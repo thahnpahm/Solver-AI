@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 72" width="320" height="72" fill="none">
+  <rect x="4" y="4" width="64" height="64" rx="14" fill="#18181b"/>
+  <line x1="16" y1="51" x2="56" y2="51" stroke="#52525b" stroke-width="2.2" stroke-linecap="round"/>
+  <line x1="21" y1="16" x2="21" y2="56" stroke="#52525b" stroke-width="2.2" stroke-linecap="round"/>
+  <line x1="26" y1="18" x2="55" y2="37" stroke="#52525b" stroke-width="2" stroke-linecap="round"/>
+  <polygon points="21,51 21,31 35,23 50,33 45,51" fill="rgba(255,255,255,0.10)" stroke="#fafafa" stroke-width="3" stroke-linejoin="round"/>
+  <line x1="28" y1="43" x2="35" y2="23" stroke="#a1a1aa" stroke-width="2" stroke-dasharray="3 3" stroke-linecap="round"/>
+  <circle cx="35" cy="23" r="5.5" fill="#22c55e" stroke="#18181b" stroke-width="2.2"/>
+  <text x="84" y="45" fill="#18181b" font-family="'Be Vietnam Pro', 'Inter', system-ui, -apple-system, sans-serif" font-size="30" font-weight="800" letter-spacing="-0.03em">SolverAI</text>
+  <text x="218" y="44" fill="#71717a" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="600">MILP</text>
+</svg>

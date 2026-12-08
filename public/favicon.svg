@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#18181b"/>
+  <!-- Constraint guide lines -->
+  <line x1="12" y1="47" x2="52" y2="47" stroke="#52525b" stroke-width="2.2" stroke-linecap="round"/>
+  <line x1="17" y1="12" x2="17" y2="52" stroke="#52525b" stroke-width="2.2" stroke-linecap="round"/>
+  <line x1="22" y1="14" x2="51" y2="33" stroke="#52525b" stroke-width="2" stroke-linecap="round"/>
+  <!-- Feasible Simplex Polytope -->
+  <polygon points="17,47 17,27 31,19 46,29 41,47" fill="rgba(255,255,255,0.10)" stroke="#fafafa" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Objective vector arrow toward optimal vertex -->
+  <line x1="24" y1="39" x2="31" y2="19" stroke="#a1a1aa" stroke-width="2" stroke-dasharray="3 3" stroke-linecap="round"/>
+  <!-- Optimal Vertex -->
+  <circle cx="31" cy="19" r="5.5" fill="#22c55e" stroke="#18181b" stroke-width="2.2"/>
+</svg>
