@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   Copy,
+  Cpu,
   Download,
   FileDown,
   FileSpreadsheet,
@@ -26,6 +27,14 @@ import {
   parseExcelWorkbook,
 } from '../engine/excelExport';
 import {
+  formulateAndSolveWithLLM,
+  isLLMConfigured,
+  LLM_PROVIDER_PRESETS,
+  LLMConfig,
+  LLMFormulatedModel,
+  LLMFormulateResult,
+} from '../engine/llmFormulator';
+import {
   buildConstraintChecks,
   MILPConstraint,
   MILPModel,
@@ -38,6 +47,8 @@ interface AgentChatAndBuilderProps {
   problems: ProblemSpec[];
   onJumpToProblem: (problemId: string) => void;
   lang: 'vi' | 'en';
+  llmConfig: LLMConfig;
+  onOpenLlmSettings: () => void;
 }
 
 interface SolvedEntry {
@@ -45,7 +56,12 @@ interface SolvedEntry {
   query: string;
   attachmentName?: string;
   imagePreviewUrl?: string;
-  reply: AgentReply;
+  source: 'local' | 'llm';
+  providerLabel?: string;
+  reply?: AgentReply;
+  llmResult?: LLMFormulateResult;
+  uploadedSheetsSnapshot?: Record<string, Array<Array<string | number | null>>>;
+  imageFileSnapshot?: File | null;
 }
 
 interface BuilderVar {
@@ -143,8 +159,9 @@ const SAMPLE_PROMPTS_VI = [
     query: 'Vận tải nước California chương 69 bài 4',
   },
   {
-    label: 'SEND + MORE = MONEY',
-    query: 'SEND + MORE = MONEY chương 70',
+    label: 'Woodco: Bàn $250, Ghế $150 (Bài mới · AI LLM)',
+    query:
+      'Xưởng Woodco đóng bàn ($250/cái) và ghế ($150/cái). Mỗi tuần có 1,200 ft2 gỗ và 600 giờ thợ. Mỗi bàn tốn 22 ft2 gỗ và 14 giờ; mỗi ghế tốn 18 ft2 gỗ và 8 giờ. Cần đóng số lượng nguyên sao cho tổng lợi nhuận lớn nhất.',
   },
 ];
 
@@ -162,8 +179,9 @@ const SAMPLE_PROMPTS_EN = [
     query: 'Vận tải nước California chương 69 bài 4',
   },
   {
-    label: 'SEND + MORE = MONEY',
-    query: 'SEND + MORE = MONEY chương 70',
+    label: 'Woodco: Desks $250, Chairs $150 (New · AI LLM)',
+    query:
+      'Woodco makes desks ($250 profit) and chairs ($150 profit). Weekly limits: 1200 sq ft wood and 600 carpentry hours. Each desk uses 22 sq ft and 14 hours; each chair uses 18 sq ft and 8 hours. Make integer units to maximize weekly profit.',
   },
 ];
 
@@ -364,7 +382,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
       return true;
     }
   } catch {
-    // Fallback below for sandboxed iframes
+    // Fallback below
   }
   try {
     const ta = document.createElement('textarea');
@@ -386,10 +404,13 @@ interface SolutionTablesCardProps {
   title: string;
   solution: SolutionResult;
   lang: 'vi' | 'en';
+  engineBadge?: string;
   explanationText?: string;
   onExportExcel: () => void;
   onExportTemplate?: () => void;
   onOpenFullModel?: () => void;
+  onEditInBuilder?: () => void;
+  onRetryWithLLM?: () => void;
   compact?: boolean;
 }
 
@@ -397,10 +418,13 @@ const SolutionTablesCard: React.FC<SolutionTablesCardProps> = ({
   title,
   solution,
   lang,
+  engineBadge,
   explanationText,
   onExportExcel,
   onExportTemplate,
   onOpenFullModel,
+  onEditInBuilder,
+  onRetryWithLLM,
   compact = false,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -424,11 +448,26 @@ const SolutionTablesCard: React.FC<SolutionTablesCardProps> = ({
     <div className="result-stage">
       <div className="result-stage-top">
         <div>
-          <div className="result-obj-label">{solution.objectiveLabel}</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <div className="result-obj-label">{solution.objectiveLabel}</div>
+            {engineBadge && <span className="engine-badge">{engineBadge}</span>}
+          </div>
           <div className="result-obj-val mono">{solution.formattedObjective}</div>
         </div>
 
         <div className="btn-row">
+          {onEditInBuilder && (
+            <button type="button" className="btn btn-sm" onClick={onEditInBuilder}>
+              <Sliders size={13} />
+              {lang === 'vi' ? 'Chỉnh sửa bảng' : 'Edit Table'}
+            </button>
+          )}
+          {onRetryWithLLM && (
+            <button type="button" className="btn btn-sm" onClick={onRetryWithLLM}>
+              <Cpu size={13} />
+              {lang === 'vi' ? 'Giải bằng AI LLM' : 'Solve via AI LLM'}
+            </button>
+          )}
           {onExportTemplate && (
             <button type="button" className="btn btn-sm" onClick={onExportTemplate}>
               <FileSpreadsheet size={13} />
@@ -648,6 +687,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
   problems,
   onJumpToProblem,
   lang,
+  llmConfig,
+  onOpenLlmSettings,
 }) => {
   const [mode, setMode] = useState<'quick' | 'builder'>('quick');
   const [history, setHistory] = useState<SolvedEntry[]>([]);
@@ -659,7 +700,9 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     Record<string, Array<Array<string | number | null>>> | undefined
   >(undefined);
   const [pendingImagePreview, setPendingImagePreview] = useState<string | null>(null);
+  const [pendingImageFile, setPendingImageFile] = useState<File | null>(null);
   const [ocrStatus, setOcrStatus] = useState<string | null>(null);
+  const [llmLoading, setLlmLoading] = useState<boolean>(false);
   const [isListening, setIsListening] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -679,6 +722,32 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     { name: 'Ngân sách Vốn', coefs: [12, 18, 10], sense: '<=', rhs: 120 },
     { name: 'Giờ Nhân công', coefs: [4, 6, 3], sense: '<=', rhs: 42 },
   ]);
+
+  const llmReady = isLLMConfigured(llmConfig);
+  const llmSupportsVision = llmReady && LLM_PROVIDER_PRESETS[llmConfig.provider].supportsVision;
+
+  const loadFormulatedIntoBuilder = (formulated: LLMFormulatedModel) => {
+    setModelTitle(formulated.title);
+    setSense(formulated.sense);
+    setVars(
+      formulated.variables.map((v) => ({
+        name: v.name,
+        coef: v.coef,
+        type: v.type,
+        lb: v.lb ?? 0,
+        ub: v.ub !== null && v.ub !== undefined ? String(v.ub) : '',
+      }))
+    );
+    setConstraints(
+      formulated.constraints.map((c) => ({
+        name: c.name,
+        coefs: formulated.variables.map((v) => c.coefs[v.name] ?? 0),
+        sense: c.sense,
+        rhs: c.rhs,
+      }))
+    );
+    setMode('builder');
+  };
 
   const applyNumericMatrixToBuilder = (numRows: number[][], sourceLabel: string) => {
     if (numRows.length < 2) return false;
@@ -719,29 +788,113 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     return true;
   };
 
-  const sendQuery = (
+  const runLLMSolve = async (
+    queryText: string,
+    sheets?: Record<string, Array<Array<string | number | null>>>,
+    imageFile?: File | null,
+    imagePreviewUrl?: string,
+    attachmentName?: string
+  ) => {
+    setLlmLoading(true);
+    setStatusNotice(null);
+    try {
+      const llmRes = await formulateAndSolveWithLLM({
+        config: llmConfig,
+        query: queryText,
+        lang,
+        uploadedSheets: sheets,
+        imageFile,
+      });
+
+      const entry: SolvedEntry = {
+        id: `llm_${Date.now()}`,
+        query: queryText,
+        attachmentName,
+        imagePreviewUrl,
+        source: 'llm',
+        providerLabel: `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} · Local MILP`,
+        llmResult: llmRes,
+        uploadedSheetsSnapshot: sheets,
+        imageFileSnapshot: imageFile,
+      };
+
+      setHistory((prev) => [entry, ...prev].slice(0, 12));
+      setActiveEntryId(entry.id);
+      setInputQuery('');
+      setPendingImageFile(null);
+      setPendingImagePreview(null);
+    } catch (err) {
+      setStatusNotice(
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setLlmLoading(false);
+    }
+  };
+
+  const sendQuery = async (
     rawText: string,
     overrideSheets?: Record<string, Array<Array<string | number | null>>>,
     imagePreviewUrl?: string,
-    overrideAttachmentName?: string
+    overrideAttachmentName?: string,
+    overrideImageFile?: File | null,
+    forceLLM = false
   ) => {
     const activeSheets = overrideSheets ?? uploadedSheets;
+    const activeImage = overrideImageFile !== undefined ? overrideImageFile : pendingImageFile;
+    const activePreview = imagePreviewUrl ?? pendingImagePreview ?? undefined;
     const trimmed = rawText.trim();
-    if (!trimmed && !activeSheets) return;
+    if (!trimmed && !activeSheets && !activeImage) return;
 
+    setStatusNotice(null);
     const effectiveQuery =
       trimmed ||
-      (lang === 'vi'
+      (activeImage
+        ? lang === 'vi'
+          ? 'Đọc đề bài từ ảnh đính kèm, mô hình hóa LP/MILP và giải tối ưu'
+          : 'Extract the optimization problem from the attached image, formulate LP/MILP, and solve'
+        : lang === 'vi'
         ? 'Giải bài toán tối ưu từ bảng dữ liệu đính kèm'
         : 'Solve optimization problem from attached table');
 
-    const reply = runLocalAgentQuery(effectiveQuery, problems, activeSheets);
+    // 1. Direct LLM route if forced, routingMode === 'always', or Vision image attached
+    if (forceLLM || (llmReady && (llmConfig.routingMode === 'always' || activeImage))) {
+      await runLLMSolve(
+        effectiveQuery,
+        activeSheets,
+        activeImage,
+        activePreview,
+        overrideAttachmentName ?? attachedFileName ?? undefined
+      );
+      return;
+    }
+
+    // 2. Run local 0-token agent first
+    const localReply = runLocalAgentQuery(effectiveQuery, problems, activeSheets);
+    const localSolved = Boolean(localReply.customSolution || localReply.matchedProblemId);
+
+    // If local didn't solve it AND LLM is configured in auto mode -> call LLM!
+    if (!localSolved && llmReady && llmConfig.routingMode === 'auto') {
+      await runLLMSolve(
+        effectiveQuery,
+        activeSheets,
+        activeImage,
+        activePreview,
+        overrideAttachmentName ?? attachedFileName ?? undefined
+      );
+      return;
+    }
+
     const entry: SolvedEntry = {
-      id: `res_${Date.now()}`,
+      id: `loc_${Date.now()}`,
       query: effectiveQuery,
       attachmentName: overrideAttachmentName ?? attachedFileName ?? undefined,
-      imagePreviewUrl,
-      reply,
+      imagePreviewUrl: activePreview,
+      source: 'local',
+      providerLabel: 'Local 0-Token',
+      reply: localReply,
+      uploadedSheetsSnapshot: activeSheets,
+      imageFileSnapshot: activeImage,
     };
 
     setHistory((prev) => [entry, ...prev].slice(0, 12));
@@ -793,7 +946,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
         if (hasFinal && latestTranscript) {
           rec.stop();
           setIsListening(false);
-          sendQuery(latestTranscript);
+          void sendQuery(latestTranscript);
         }
       };
 
@@ -835,7 +988,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
       lower.endsWith('.jpeg') ||
       lower.endsWith('.webp')
     ) {
-      await handleImageOcr(file);
+      await handleImageInput(file);
       return;
     }
 
@@ -853,8 +1006,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
           applyNumericMatrixToBuilder(numMat, `Từ file ${file.name}`);
         }
 
-        const queryFromText = inputQuery.trim() || text.slice(0, 600);
-        sendQuery(queryFromText, sheets, undefined, label);
+        const queryFromText = inputQuery.trim() || text.slice(0, 1200);
+        await sendQuery(queryFromText, sheets, undefined, label);
         return;
       }
 
@@ -870,11 +1023,11 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
         applyNumericMatrixToBuilder(numMat, `Từ Excel ${file.name}`);
       }
 
-      sendQuery(
+      await sendQuery(
         inputQuery.trim() ||
           (lang === 'vi'
-            ? `Giải bài toán từ file Excel ${file.name}`
-            : `Solve from Excel ${file.name}`),
+            ? `Giải bài toán tối ưu từ file Excel ${file.name}`
+            : `Solve optimization problem from Excel ${file.name}`),
         parsed.sheets,
         undefined,
         label
@@ -888,11 +1041,28 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     }
   };
 
-  // Image OCR Input (.png, .jpg, .jpeg, .webp + Ctrl+V paste)
-  const handleImageOcr = async (file: File) => {
+  // Image Input (Direct Vision LLM if configured, else Tesseract.js client OCR)
+  const handleImageInput = async (file: File) => {
     setStatusNotice(null);
     const previewUrl = URL.createObjectURL(file);
     setPendingImagePreview(previewUrl);
+    setPendingImageFile(file);
+
+    if (llmSupportsVision) {
+      await sendQuery(
+        inputQuery.trim() ||
+          (lang === 'vi'
+            ? 'Đọc đề bài và bảng số liệu từ ảnh, lập mô hình LP/MILP và giải tối ưu.'
+            : 'Read the optimization problem from this image, formulate LP/MILP, and solve.'),
+        uploadedSheets,
+        previewUrl,
+        file.name || 'Image',
+        file,
+        true
+      );
+      return;
+    }
+
     setOcrStatus(
       lang === 'vi'
         ? 'Đang tải bộ đọc ảnh OCR...'
@@ -928,8 +1098,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
       if (!extracted) {
         setStatusNotice(
           lang === 'vi'
-            ? 'Không nhận diện được chữ rõ nét trong ảnh. Hãy thử ảnh rõ hơn hoặc chuyển sang Bảng thủ công.'
-            : 'No readable text detected in the image. Try a clearer image or use Manual Builder.'
+            ? 'Không nhận diện được chữ rõ nét trong ảnh. Hãy cấu hình Gemini Vision trong mục AI LLM hoặc nhập đề bài trực tiếp.'
+            : 'No readable text detected. Try configuring Gemini Vision in AI LLM or type the problem.'
         );
         return;
       }
@@ -945,19 +1115,21 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
       }
 
       setInputQuery(extracted.replace(/\s+/g, ' ').slice(0, 300));
-      sendQuery(
+      await sendQuery(
         extracted,
         ocrSheets,
         previewUrl,
-        file.name || 'Clipboard Image'
+        file.name || 'Clipboard Image',
+        file
       );
       setPendingImagePreview(null);
+      setPendingImageFile(null);
     } catch {
       setOcrStatus(null);
       setStatusNotice(
         lang === 'vi'
-          ? 'Không thể tải bộ OCR khi ngoại tuyến. Bạn vẫn có thể tải file .xlsx/.csv/.txt hoặc nhập bảng thủ công.'
-          : 'Client-side OCR CDN is offline. Please upload .xlsx/.csv/.txt or use Manual Builder.'
+          ? 'Không thể tải bộ OCR ngoại tuyến. Hãy cấu hình Gemini trong AI LLM hoặc tải file .xlsx/.csv.'
+          : 'Client-side OCR CDN is offline. Configure Gemini in AI LLM or upload .xlsx/.csv.'
       );
     }
   };
@@ -1097,9 +1269,10 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     [history, activeEntryId]
   );
 
-  const activeMatchedProblem = activeEntry?.reply.matchedProblemId
-    ? problems.find((p) => p.id === activeEntry.reply.matchedProblemId)
-    : undefined;
+  const activeMatchedProblem =
+    activeEntry?.source === 'local' && activeEntry.reply?.matchedProblemId
+      ? problems.find((p) => p.id === activeEntry.reply?.matchedProblemId)
+      : undefined;
 
   const activeMatchedTablesAndScalars = useMemo(() => {
     if (!activeMatchedProblem) return null;
@@ -1115,10 +1288,19 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
   }, [activeMatchedProblem]);
 
   const activeSolution =
-    activeEntry?.reply.customSolution ?? activeMatchedTablesAndScalars?.sol ?? null;
-  const activeExportTitle = activeMatchedProblem
-    ? `${activeMatchedProblem.code}_${activeMatchedProblem.titleVi}`
-    : activeEntry?.query.slice(0, 36) || 'Ket_Qua_Toi_Uu';
+    activeEntry?.llmResult?.solution ??
+    activeEntry?.reply?.customSolution ??
+    activeMatchedTablesAndScalars?.sol ??
+    null;
+
+  const activeExportTitle =
+    activeEntry?.llmResult?.formulated.title ??
+    (activeMatchedProblem
+      ? `${activeMatchedProblem.code}_${activeMatchedProblem.titleVi}`
+      : activeEntry?.query.slice(0, 36) || 'Ket_Qua_Toi_Uu');
+
+  const activeExplanationText =
+    activeEntry?.llmResult?.messageVi ?? activeEntry?.reply?.messageVi ?? '';
 
   const samples = lang === 'vi' ? SAMPLE_PROMPTS_VI : SAMPLE_PROMPTS_EN;
 
@@ -1147,18 +1329,28 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
           </button>
         </div>
 
-        {mode === 'quick' && history.length > 0 && (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              setHistory([]);
-              setActiveEntryId(null);
-            }}
-          >
-            {lang === 'vi' ? 'Xóa lịch sử' : 'Clear history'}
+        <div className="btn-row">
+          <button type="button" className="btn btn-sm" onClick={onOpenLlmSettings}>
+            <span className={`dot ${llmReady ? 'dot-ok' : 'dot-muted'}`} />
+            {llmReady
+              ? `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} (${llmConfig.routingMode})`
+              : lang === 'vi'
+              ? 'Kết nối AI LLM cho bài ngoài DB'
+              : 'Connect AI LLM for new problems'}
           </button>
-        )}
+          {mode === 'quick' && history.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setHistory([]);
+                setActiveEntryId(null);
+              }}
+            >
+              {lang === 'vi' ? 'Xóa lịch sử' : 'Clear'}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* MODE 1: QUICK MULTIMODAL SOLVER */}
@@ -1180,7 +1372,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                 const blob = item.getAsFile();
                 if (blob) {
                   e.preventDefault();
-                  void handleImageOcr(blob);
+                  void handleImageInput(blob);
                   return;
                 }
               }
@@ -1191,7 +1383,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
             className="composer-box"
             onSubmit={(e) => {
               e.preventDefault();
-              sendQuery(inputQuery);
+              void sendQuery(inputQuery);
             }}
           >
             <textarea
@@ -1199,20 +1391,20 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
               rows={2}
               placeholder={
                 lang === 'vi'
-                  ? 'Mô tả bài toán, nói qua Mic, kéo thả file Excel/CSV hoặc dán ảnh (Ctrl+V)...'
-                  : 'Describe an optimization problem, dictate via Mic, drop Excel/CSV, or paste image (Ctrl+V)...'
+                  ? 'Mô tả bài toán bất kỳ (trong hoặc ngoài Ch. 68–71), nói qua Mic, kéo thả Excel/CSV hoặc dán ảnh (Ctrl+V)...'
+                  : 'Describe any optimization problem, dictate via Mic, drop Excel/CSV, or paste image (Ctrl+V)...'
               }
               value={inputQuery}
               onChange={(e) => setInputQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  sendQuery(inputQuery);
+                  void sendQuery(inputQuery);
                 }
               }}
             />
 
-            {(pendingImagePreview || ocrStatus) && (
+            {(pendingImagePreview || ocrStatus || llmLoading) && (
               <div className="composer-status-strip">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                   {pendingImagePreview && (
@@ -1222,14 +1414,21 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                       className="ocr-mini-thumb"
                     />
                   )}
-                  {ocrStatus && <Loader2 size={14} className="spin-icon" />}
-                  <span>{ocrStatus}</span>
+                  {(ocrStatus || llmLoading) && <Loader2 size={14} className="spin-icon" />}
+                  <span>
+                    {llmLoading
+                      ? lang === 'vi'
+                        ? `Đang nhờ ${LLM_PROVIDER_PRESETS[llmConfig.provider].name} lập mô hình & giải Local MILP...`
+                        : `Formulating with ${LLM_PROVIDER_PRESETS[llmConfig.provider].name} & solving MILP...`
+                      : ocrStatus ?? (lang === 'vi' ? 'Ảnh đã sẵn sàng' : 'Image ready')}
+                  </span>
                 </div>
                 <button
                   type="button"
                   className="icon-clear-btn"
                   onClick={() => {
                     setPendingImagePreview(null);
+                    setPendingImageFile(null);
                     setOcrStatus(null);
                   }}
                 >
@@ -1279,7 +1478,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) void handleImageOcr(f);
+                    if (f) void handleImageInput(f);
                     e.target.value = '';
                   }}
                 />
@@ -1318,9 +1517,10 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                 </button>
               </div>
 
-              <button type="submit" className="btn btn-primary btn-sm">
+              <button type="submit" className="btn btn-primary btn-sm" disabled={llmLoading}>
+                {llmLoading && <Loader2 size={13} className="spin-icon" />}
                 {lang === 'vi' ? 'Giải toán' : 'Solve'}
-                <ArrowRight size={14} />
+                {!llmLoading && <ArrowRight size={14} />}
               </button>
             </div>
           </form>
@@ -1331,14 +1531,13 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                 key={idx}
                 type="button"
                 className="sample-link"
-                onClick={() => sendQuery(s.query)}
+                onClick={() => void sendQuery(s.query)}
               >
                 {s.label}
               </button>
             ))}
           </div>
 
-          {/* History switcher (when multiple queries were run) */}
           {history.length > 1 && (
             <div className="history-strip">
               {history.map((h) => (
@@ -1355,11 +1554,13 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
             </div>
           )}
 
-          {/* Active Result OR Compact 3-Column Guide */}
           {activeEntry ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               {(activeEntry.imagePreviewUrl || activeEntry.attachmentName) && (
-                <div className="info-banner" style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <div
+                  className="info-banner"
+                  style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}
+                >
                   {activeEntry.imagePreviewUrl && (
                     <img
                       src={activeEntry.imagePreviewUrl}
@@ -1379,16 +1580,45 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                   title={activeExportTitle}
                   solution={activeSolution}
                   lang={lang}
-                  explanationText={activeEntry.reply.messageVi}
+                  engineBadge={activeEntry.providerLabel}
+                  explanationText={activeExplanationText}
                   onOpenFullModel={
                     activeMatchedProblem
                       ? () => onJumpToProblem(activeMatchedProblem.id)
                       : undefined
                   }
+                  onEditInBuilder={
+                    activeEntry.llmResult
+                      ? () => loadFormulatedIntoBuilder(activeEntry.llmResult!.formulated)
+                      : undefined
+                  }
+                  onRetryWithLLM={
+                    activeEntry.source === 'local' && llmReady
+                      ? () =>
+                          void runLLMSolve(
+                            activeEntry.query,
+                            activeEntry.uploadedSheetsSnapshot,
+                            activeEntry.imageFileSnapshot,
+                            activeEntry.imagePreviewUrl,
+                            activeEntry.attachmentName
+                          )
+                      : undefined
+                  }
                   onExportTemplate={
-                    activeMatchedProblem &&
-                    activeMatchedTablesAndScalars &&
-                    !activeEntry.reply.customSolution
+                    activeEntry.llmResult
+                      ? () =>
+                          exportPracticeTemplateToExcel(
+                            activeEntry.llmResult!.problemSpec,
+                            {
+                              model_coefficients:
+                                activeEntry.llmResult!.problemSpec.tables[0]?.values ?? [],
+                            },
+                            {},
+                            activeEntry.llmResult!.solution
+                          )
+                      : activeMatchedProblem &&
+                        activeMatchedTablesAndScalars &&
+                        !activeEntry.reply?.customSolution
                       ? () =>
                           exportPracticeTemplateToExcel(
                             activeMatchedProblem,
@@ -1399,10 +1629,20 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                       : undefined
                   }
                   onExportExcel={() => {
-                    if (
+                    if (activeEntry.llmResult) {
+                      exportProblemToExcel(
+                        activeEntry.llmResult.problemSpec,
+                        {
+                          model_coefficients:
+                            activeEntry.llmResult.problemSpec.tables[0]?.values ?? [],
+                        },
+                        {},
+                        activeEntry.llmResult.solution
+                      );
+                    } else if (
                       activeMatchedProblem &&
                       activeMatchedTablesAndScalars &&
-                      !activeEntry.reply.customSolution
+                      !activeEntry.reply?.customSolution
                     ) {
                       exportProblemToExcel(
                         activeMatchedProblem,
@@ -1414,19 +1654,55 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                       exportCustomSolutionAsExcel(
                         activeExportTitle,
                         activeSolution,
-                        activeEntry.reply.customExcelGuide
+                        activeEntry.reply?.customExcelGuide
                       );
                     }
                   }}
                 />
               ) : (
-                <div className="panel">
-                  <div className="msg-markdown">
-                    {renderSimpleMarkdown(activeEntry.reply.messageVi)}
-                  </div>
-                  {activeEntry.reply.suggestedProblemIds &&
+                <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                  {!llmReady && (
+                    <div
+                      className="info-banner"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '0.75rem',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span>
+                        {lang === 'vi'
+                          ? 'Bài toán này chưa có sẵn trong 39 bài mẫu. Kết nối AI LLM miễn phí (Gemini / Groq / Ollama) để AI tự lập mô hình & giải chính xác!'
+                          : 'This problem is outside the 39-problem database. Connect a free AI LLM (Gemini / Groq / Ollama) to formulate and solve it automatically.'}
+                      </span>
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={onOpenLlmSettings}
+                        >
+                          <Cpu size={13} />
+                          {lang === 'vi' ? 'Cài đặt AI LLM' : 'Setup AI LLM'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setMode('builder')}
+                        >
+                          <Sliders size={13} />
+                          {lang === 'vi' ? 'Mở Bảng thủ công' : 'Manual Table'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="msg-markdown">{renderSimpleMarkdown(activeExplanationText)}</div>
+
+                  {activeEntry.reply?.suggestedProblemIds &&
                     activeEntry.reply.suggestedProblemIds.length > 0 && (
-                      <div className="sample-row" style={{ marginTop: '0.75rem' }}>
+                      <div className="sample-row">
                         {activeEntry.reply.suggestedProblemIds.map((pid) => {
                           const p = problems.find((item) => item.id === pid);
                           if (!p) return null;
@@ -1450,35 +1726,35 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
             <div className="guide-grid">
               <div className="guide-tile">
                 <div className="guide-tile-title">
-                  <Mic size={14} />
-                  {lang === 'vi' ? 'Nói hoặc gõ đề bài' : 'Speak or type'}
+                  <Cpu size={14} />
+                  {lang === 'vi' ? 'AI LLM + Local MILP' : 'Neuro-Symbolic AI LLM'}
                 </div>
                 <div className="guide-tile-desc">
                   {lang === 'vi'
-                    ? 'Hỗ trợ câu hỏi tiếng Việt/Anh, xếp ca 7 ngày, vay trả góp, đổi xu hoặc gọi mã bài Ch. 68–71.'
-                    : 'Natural language parsing for schedules, loans, coin change, or Ch. 68–71 problems.'}
+                    ? 'Bài trong Ch. 68–71 giải 0-Token; bài lạ bên ngoài có thể bật Gemini/Groq/Ollama để AI tự lập mô hình.'
+                    : 'Known Ch. 68–71 models run 0-token locally; brand-new word problems use your LLM + exact MILP.'}
                 </div>
               </div>
               <div className="guide-tile">
                 <div className="guide-tile-title">
                   <ImagePlus size={14} />
-                  {lang === 'vi' ? 'Tải Excel hoặc dán ảnh Ctrl+V' : 'Upload Excel or paste image'}
+                  {lang === 'vi' ? 'Nói · File · Ảnh (Ctrl+V)' : 'Voice · File · Image'}
                 </div>
                 <div className="guide-tile-desc">
                   {lang === 'vi'
-                    ? 'Tự đọc bảng .xlsx, .csv, .txt hoặc quét chữ/số từ ảnh chụp màn hình đề bài.'
-                    : 'Reads .xlsx, .csv, .txt files or extracts tables from pasted screenshots via OCR.'}
+                    ? 'Nhận giọng nói, đọc bảng .xlsx/.csv/.txt hoặc đọc trực tiếp đề bài từ ảnh chụp màn hình.'
+                    : 'Voice dictation, .xlsx/.csv/.txt ingestion, and direct Vision/OCR extraction from screenshots.'}
                 </div>
               </div>
               <div className="guide-tile">
                 <div className="guide-tile-title">
                   <FileSpreadsheet size={14} />
-                  {lang === 'vi' ? 'Xuất bảng & Mẫu Excel Solver' : 'Clean tables & Excel'}
+                  {lang === 'vi' ? 'Xuất bảng & Mẫu Excel' : 'Clean Tables & Excel'}
                 </div>
                 <div className="guide-tile-desc">
                   {lang === 'vi'
                     ? 'Xuất file .xlsx bài giải, file mẫu tự điền hàm Solver, CSV hoặc Copy Bảng trực tiếp.'
-                    : 'Download solved .xlsx, blank Solver practice templates, CSV, or copy clean tables.'}
+                    : 'Export solved .xlsx, blank Solver practice templates, CSV, or copy clean tables.'}
                 </div>
               </div>
             </div>

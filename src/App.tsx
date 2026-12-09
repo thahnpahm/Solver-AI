@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckSquare, Layers, Moon, Sparkles, Sun } from 'lucide-react';
+import { CheckSquare, Cpu, Layers, Moon, Sparkles, Sun } from 'lucide-react';
 import { ProblemSpec } from './types';
 import { CHAPTER_68_PROBLEMS } from './chapters/chapter68';
 import { CHAPTER_69_PROBLEMS } from './chapters/chapter69';
@@ -8,6 +8,13 @@ import { CHAPTER_71_PROBLEMS } from './chapters/chapter71';
 import { ProblemWorkbench } from './components/ProblemWorkbench';
 import { AgentChatAndBuilder } from './components/AgentChatAndBuilder';
 import { TestSuiteView } from './components/TestSuiteView';
+import { LlmSettingsModal } from './components/LlmSettingsModal';
+import {
+  isLLMConfigured,
+  LLMConfig,
+  loadLLMConfig,
+  saveLLMConfig,
+} from './engine/llmFormulator';
 import { FadeIn, useHighlightBounds } from './components/Motion';
 
 type ActiveTab = 'agent' | 'workbench' | 'testsuite';
@@ -40,6 +47,10 @@ export const App: React.FC = () => {
   );
   const [lang, setLang] = useState<'vi' | 'en'>('vi');
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [llmConfig, setLlmConfig] = useState<LLMConfig>(loadLLMConfig);
+  const [llmModalOpen, setLlmModalOpen] = useState(false);
+
+  const llmActive = isLLMConfigured(llmConfig);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -134,6 +145,21 @@ export const App: React.FC = () => {
 
             <button
               type="button"
+              className="btn btn-sm"
+              onClick={() => setLlmModalOpen(true)}
+              title={
+                lang === 'vi'
+                  ? 'Cấu hình AI LLM (Gemini / Groq / OpenAI / Ollama)'
+                  : 'Configure AI LLM (BYOK)'
+              }
+            >
+              <span className={`dot ${llmActive ? 'dot-ok' : 'dot-muted'}`} />
+              <Cpu size={13} />
+              AI LLM
+            </button>
+
+            <button
+              type="button"
               className="icon-btn"
               onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
               title={
@@ -177,6 +203,8 @@ export const App: React.FC = () => {
               problems={allProblems}
               onJumpToProblem={handleJumpToProblem}
               lang={lang}
+              llmConfig={llmConfig}
+              onOpenLlmSettings={() => setLlmModalOpen(true)}
             />
           )}
 
@@ -198,6 +226,18 @@ export const App: React.FC = () => {
           )}
         </FadeIn>
       </main>
+
+      {llmModalOpen && (
+        <LlmSettingsModal
+          config={llmConfig}
+          lang={lang}
+          onSave={(next) => {
+            setLlmConfig(next);
+            saveLLMConfig(next);
+          }}
+          onClose={() => setLlmModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

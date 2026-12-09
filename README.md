@@ -12,7 +12,10 @@ Live Demo (GitHub Pages): **https://thahnpahm.github.io/Solver-AI/**
 
 ## Key Features
 
-- **100% Client-Side Optimization (`0` API Token Cost):** Pure TypeScript **Two-Phase Simplex LP + Branch-and-Bound MILP** engine (`src/engine/milpSolver.ts`) running directly in the browser in milliseconds.
+- **Neuro-Symbolic AI LLM (BYOK — Solve Any Problem Outside the Database):**
+  - Supports **Google Gemini** (including direct Vision image reading), **Groq**, **OpenRouter**, **OpenAI**, and **Ollama** (100% local), configured safely in browser `localStorage` via the **AI LLM** modal.
+  - The LLM formulates arbitrary word problems, Excel/CSV tables, or pasted screenshots into strict LP/MILP JSON, and the local `solveMILP()` engine computes the exact proven mathematical optimum with zero arithmetic hallucination.
+- **100% Client-Side Optimization (`0` API Token Cost for Known Models):** Pure TypeScript **Two-Phase Simplex LP + Branch-and-Bound MILP** engine (`src/engine/milpSolver.ts`) running directly in the browser in milliseconds.
 - **Multimodal Quick Solve (Text · Voice · File · Image OCR):**
   - Natural language Vietnamese/English problem parser (`src/engine/agentNlp.ts`) for workforce scheduling, loans, coin change, knapsack/project selection, and textbook lookups.
   - Web Speech API voice dictation, `.xlsx` / `.xls` / `.csv` / `.txt` table ingestion, and client-side Tesseract.js OCR for pasted problem screenshots (`Ctrl+V`).
