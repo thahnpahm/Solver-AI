@@ -192,9 +192,12 @@ export interface LLMFormulatedModel {
 }
 
 export interface LLMFormulateResult {
-  formulated: LLMFormulatedModel;
-  solution: SolutionResult;
-  problemSpec: ProblemSpec;
+  kind: 'optimization' | 'chat' | 'batch_chapter';
+  formulated?: LLMFormulatedModel;
+  solution?: SolutionResult;
+  problemSpec?: ProblemSpec;
+  batchChapters?: number[];
+  batchPreferTemplate?: boolean;
   messageVi: string;
 }
 
@@ -262,6 +265,48 @@ export function parseAndSolveLLMJson(
         ? `AI trả về JSON chưa hợp lệ: ${err instanceof Error ? err.message : String(err)}`
         : `Invalid JSON returned by AI: ${err instanceof Error ? err.message : String(err)}`
     );
+  }
+
+  if (parsed.kind === 'batch_chapter') {
+    const rawChapters = Array.isArray(parsed.chapters) ? parsed.chapters : [];
+    const validChapters = Array.from(
+      new Set(
+        rawChapters
+          .map((c) => Number(c))
+          .filter((c) => c === 68 || c === 69 || c === 70 || c === 71)
+      )
+    ).sort((a, b) => a - b);
+    const batchChapters = validChapters.length > 0 ? validChapters : [68, 69, 70, 71];
+    const replyText =
+      typeof parsed.replyVi === 'string' && parsed.replyVi.trim()
+        ? parsed.replyVi.trim()
+        : lang === 'vi'
+        ? `Đang tổng hợp và giải toàn bộ bài trong Chương ${batchChapters.join(', ')}...`
+        : `Solving all models in Chapters ${batchChapters.join(', ')}...`;
+    return {
+      kind: 'batch_chapter',
+      batchChapters,
+      batchPreferTemplate: Boolean(parsed.templateOnly),
+      messageVi: replyText,
+    };
+  }
+
+  if (
+    parsed.kind === 'chat' ||
+    (parsed.kind !== 'optimization' &&
+      typeof parsed.replyVi === 'string' &&
+      !Array.isArray(parsed.variables))
+  ) {
+    const replyText =
+      typeof parsed.replyVi === 'string' && parsed.replyVi.trim()
+        ? parsed.replyVi.trim()
+        : lang === 'vi'
+        ? 'Xin chào! Hãy nhập đề bài toán tối ưu (kèm số liệu, file Excel hoặc ảnh) để tôi mô hình hóa và giải giúp bạn.'
+        : 'Hello! Enter an optimization problem (with numbers, an Excel file, or an image) to formulate and solve it.';
+    return {
+      kind: 'chat',
+      messageVi: replyText,
+    };
   }
 
   if (!Array.isArray(parsed.variables) || parsed.variables.length === 0) {
@@ -528,6 +573,7 @@ export function parseAndSolveLLMJson(
   }
 
   return {
+    kind: 'optimization',
     formulated,
     solution,
     problemSpec,
@@ -568,13 +614,28 @@ function fileToBase64(file: File): Promise<{ mimeType: string; base64: string; d
   });
 }
 
-const SYSTEM_PROMPT = `You are an expert Operations Research & Excel Solver mathematical modeler.
-Given a user's optimization problem (in Vietnamese or English, optionally with spreadsheet data or an image), formulate it as an exact Linear Programming (LP) or Mixed-Integer Linear Programming (MILP) model in strict JSON.
+const SYSTEM_PROMPT = `You are an expert Operations Research & Excel Solver assistant (SolverAI).
+First, classify the user's intent accurately. Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) in ONE of these three schemas:
 
-CRITICAL RULES:
-1. Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON).
-2. Use EXACTLY this JSON schema:
+CASE 1 — NOT an optimization problem (casual chat, greetings, weather, jokes, conceptual questions like "Simplex LP là gì?", or ambiguous messages with no concrete numbers/constraints):
+Do NOT invent fake variables or fake LP models! Return:
 {
+  "kind": "chat",
+  "replyVi": "Concise, helpful conversational reply in the user's language (Vietnamese if user wrote Vietnamese)."
+}
+
+CASE 2 — Batch request to solve all or multiple textbook problems from Wayne Winston Chapters 68, 69, 70, or 71 (e.g. "giải tất cả bài chapter 70 và kết hợp vào 1 file"):
+{
+  "kind": "batch_chapter",
+  "chapters": [70],
+  "templateOnly": false,
+  "replyVi": "Short Vietnamese confirmation"
+}
+
+CASE 3 — Concrete optimization problem (word problem, attached spreadsheet, or problem image):
+Formulate it as an exact Linear Programming (LP) or Mixed-Integer Linear Programming (MILP) model in strict JSON:
+{
+  "kind": "optimization",
   "title": "Short descriptive problem title",
   "summaryVi": "Concise 1-2 sentence Vietnamese summary of the decision problem",
   "sense": "max" | "min",
@@ -607,10 +668,11 @@ CRITICAL RULES:
     "=SUMPRODUCT(...)"
   ]
 }
-3. Variable names must be valid identifiers without spaces (e.g. "Desk", "Chair", "x1", "P1"). Every key inside constraint.coefs MUST match a variable.name exactly.
-4. Put upper bounds like "demand <= 80" or "at most 400 hours" either in variable.ub OR as a constraint (avoid redundant conflicting signs). Default lb is 0 unless negative values are explicitly allowed.
-5. Make sure all numbers are plain JSON numbers (never expressions like "40*60" — compute 2400).
-6. For integer/binary word problems (people, shifts, shoes, desks, chairs, coins, yes/no projects), set "type": "integer" or "binary" accurately.`;
+RULES FOR CASE 3:
+- Variable names must be valid identifiers without spaces (e.g. "Desk", "Chair", "x1", "P1"). Every key inside constraint.coefs MUST match a variable.name exactly.
+- Put upper bounds like "demand <= 80" or "at most 400 hours" either in variable.ub OR as a constraint (avoid redundant conflicting signs). Default lb is 0 unless negative values are explicitly allowed.
+- Make sure all numbers are plain JSON numbers (never expressions like "40*60" — compute 2400).
+- For integer/binary word problems (people, shifts, shoes, desks, chairs, coins, yes/no projects), set "type": "integer" or "binary" accurately.`;
 
 function buildFriendlyHttpError(status: number, bodyText: string, provider: LLMProviderId, lang: 'vi' | 'en'): string {
   if (status === 401 || status === 403) {

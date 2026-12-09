@@ -20,8 +20,14 @@ import {
   X,
 } from 'lucide-react';
 import { ExcelGuide, ProblemSpec, SolutionResult } from '../types';
-import { AgentReply, runLocalAgentQuery } from '../engine/agentNlp';
 import {
+  AgentReply,
+  BatchSolvedItem,
+  runLocalAgentQuery,
+  solveChaptersBatch,
+} from '../engine/agentNlp';
+import {
+  exportBatchWorkbookToExcel,
   exportPracticeTemplateToExcel,
   exportProblemToExcel,
   parseExcelWorkbook,
@@ -147,16 +153,16 @@ function loadTesseractFromCdn(): Promise<TesseractGlobal> {
 
 const SAMPLE_PROMPTS_VI = [
   {
+    label: 'Tất cả Chương 70 → 1 file',
+    query: 'Giải và cho tôi kết quả của tất cả bài chapter 70 và kết hợp vào 1 file',
+  },
+  {
     label: 'Xếp ca 7 ngày',
     query: 'Xếp ca 7 ngày nhu cầu: 15, 13, 15, 17, 9, 10, 16',
   },
   {
     label: 'Vay $25k · 9%/năm · 36 tháng',
     query: 'Vay 25000 USD lãi suất 9%/năm trong 36 tháng trả mỗi tháng bao nhiêu?',
-  },
-  {
-    label: 'Vận tải nước California',
-    query: 'Vận tải nước California chương 69 bài 4',
   },
   {
     label: 'Woodco: Bàn $250, Ghế $150 (Bài mới · AI LLM)',
@@ -167,16 +173,16 @@ const SAMPLE_PROMPTS_VI = [
 
 const SAMPLE_PROMPTS_EN = [
   {
+    label: 'All Chapter 70 → 1 Excel file',
+    query: 'Solve all problems in chapter 70 and combine into 1 file',
+  },
+  {
     label: '7-day shift schedule',
     query: 'Xếp ca 7 ngày nhu cầu: 15, 13, 15, 17, 9, 10, 16',
   },
   {
     label: '$25k loan · 9% · 36m',
     query: 'Vay 25000 USD lãi suất 9%/năm trong 36 tháng trả mỗi tháng bao nhiêu?',
-  },
-  {
-    label: 'California water transport',
-    query: 'Vận tải nước California chương 69 bài 4',
   },
   {
     label: 'Woodco: Desks $250, Chairs $150 (New · AI LLM)',
@@ -683,6 +689,206 @@ const SolutionTablesCard: React.FC<SolutionTablesCardProps> = ({
   );
 };
 
+interface BatchResultsCardProps {
+  title: string;
+  items: BatchSolvedItem[];
+  chapters: number[];
+  lang: 'vi' | 'en';
+  engineBadge?: string;
+  onJumpToProblem: (problemId: string) => void;
+}
+
+const BatchResultsCard: React.FC<BatchResultsCardProps> = ({
+  title,
+  items,
+  chapters,
+  lang,
+  engineBadge,
+  onJumpToProblem,
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  const optimalCount = items.filter((it) => it.solution.status === 'optimal').length;
+  const chSlug = chapters.length > 0 ? chapters.join('_') : 'batch';
+
+  const buildSummaryRows = (): Array<Array<string | number>> => {
+    const header =
+      lang === 'vi'
+        ? ['Mã bài', 'Chương', 'Tên bài toán', 'Trạng thái', 'Mục tiêu', 'Giá trị tối ưu', 'Ràng buộc']
+        : ['Code', 'Chapter', 'Problem', 'Status', 'Objective', 'Optimal Value', 'Constraints'];
+    const body = items.map((it) => {
+      const okCons = it.solution.constraintChecks.filter((c) => c.satisfied).length;
+      const totCons = it.solution.constraintChecks.length;
+      return [
+        it.problem.code,
+        it.problem.chapter,
+        lang === 'vi' ? it.problem.titleVi : it.problem.titleEn,
+        it.solution.status.toUpperCase(),
+        it.solution.objectiveLabel,
+        it.solution.formattedObjective,
+        totCons > 0 ? `${okCons}/${totCons} OK` : 'OK',
+      ];
+    });
+    return [header, ...body];
+  };
+
+  const handleDownloadCsv = () => {
+    const rows = buildSummaryRows();
+    const csvLines = rows.map((row) =>
+      row
+        .map((cell) => {
+          const s = String(cell ?? '');
+          return s.includes(',') || s.includes('"') || s.includes('\n')
+            ? `"${s.replace(/"/g, '""')}"`
+            : s;
+        })
+        .join(',')
+    );
+    const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `SolverAI_Chapter_${chSlug}_Summary.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const handleCopyTsv = async () => {
+    const rows = buildSummaryRows();
+    const tsv = rows.map((r) => r.map((c) => String(c ?? '')).join('\t')).join('\n');
+    const ok = await copyTextSafe(tsv);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  return (
+    <div className="result-stage">
+      <div className="result-stage-top">
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <div className="result-obj-label">{title}</div>
+            {engineBadge && <span className="engine-badge">{engineBadge}</span>}
+            <span className="badge-ok">
+              {optimalCount} / {items.length} OPTIMAL
+            </span>
+          </div>
+          <div className="result-obj-val mono" style={{ fontSize: '1.05rem', marginTop: '0.2rem' }}>
+            {lang === 'vi'
+              ? `Tổng hợp ${items.length + 1} sheets (Summary + ${items.length} bài) trong 1 file .xlsx`
+              : `Combined ${items.length + 1} sheets (Summary + ${items.length} models) in 1 .xlsx file`}
+          </div>
+        </div>
+
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() =>
+              exportBatchWorkbookToExcel(
+                `SolverAI_Chapter_${chSlug}_Solutions.xlsx`,
+                title,
+                items,
+                'solution'
+              )
+            }
+          >
+            <Download size={13} />
+            {lang === 'vi' ? 'Tải 1 File Bài Giải (.xlsx)' : 'Combined Solutions (.xlsx)'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() =>
+              exportBatchWorkbookToExcel(
+                `SolverAI_Chapter_${chSlug}_Templates.xlsx`,
+                `${title} (Practice Templates)`,
+                items,
+                'template'
+              )
+            }
+          >
+            <FileSpreadsheet size={13} />
+            {lang === 'vi' ? 'Tải 1 File Mẫu (.xlsx)' : 'Combined Templates (.xlsx)'}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={handleDownloadCsv}>
+            <FileDown size={13} />
+            CSV
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => void handleCopyTsv()}>
+            {copied ? (
+              <>
+                <Check size={13} color="var(--accent-ok)" />
+                {lang === 'vi' ? 'Đã copy' : 'Copied'}
+              </>
+            ) : (
+              <>
+                <Copy size={13} />
+                {lang === 'vi' ? 'Copy Bảng' : 'Copy Table'}
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <div className="result-stage-body">
+        <div className="sheet-wrapper" style={{ maxHeight: 460 }}>
+          <table className="sheet-table">
+            <thead>
+              <tr>
+                <th>{lang === 'vi' ? 'Mã' : 'Code'}</th>
+                <th>{lang === 'vi' ? 'Tên bài toán' : 'Problem'}</th>
+                <th style={{ textAlign: 'center' }}>{lang === 'vi' ? 'Trạng thái' : 'Status'}</th>
+                <th>{lang === 'vi' ? 'Giá trị tối ưu' : 'Optimal Value'}</th>
+                <th style={{ textAlign: 'center' }}>{lang === 'vi' ? 'Ràng buộc' : 'Constraints'}</th>
+                <th style={{ textAlign: 'right' }}>{lang === 'vi' ? 'Chi tiết' : 'Inspect'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((it) => {
+                const okCons = it.solution.constraintChecks.filter((c) => c.satisfied).length;
+                const totCons = it.solution.constraintChecks.length;
+                const allOk = totCons === 0 || okCons === totCons;
+                return (
+                  <tr key={it.problem.id}>
+                    <td className="row-header">{it.problem.code}</td>
+                    <td>{lang === 'vi' ? it.problem.titleVi : it.problem.titleEn}</td>
+                    <td style={{ textAlign: 'center' }}>
+                      <span className={it.solution.status === 'optimal' ? 'badge-ok' : 'badge-fail'}>
+                        {it.solution.status.toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="accent-text">{it.solution.formattedObjective}</td>
+                    <td style={{ textAlign: 'center' }}>
+                      <span className={allOk ? 'badge-ok' : 'badge-fail'}>
+                        {totCons > 0 ? `${okCons}/${totCons}` : 'OK'}
+                      </span>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onJumpToProblem(it.problem.id)}
+                      >
+                        {lang === 'vi' ? 'Mở' : 'Open'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
   problems,
   onJumpToProblem,
@@ -806,13 +1012,41 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
         imageFile,
       });
 
+      if (llmRes.kind === 'batch_chapter') {
+        const batchReply = solveChaptersBatch(
+          llmRes.batchChapters ?? [70],
+          problems,
+          Boolean(llmRes.batchPreferTemplate)
+        );
+        const entry: SolvedEntry = {
+          id: `loc_${Date.now()}`,
+          query: queryText,
+          attachmentName,
+          imagePreviewUrl,
+          source: 'local',
+          providerLabel: `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} → Local MILP`,
+          reply: batchReply,
+          uploadedSheetsSnapshot: sheets,
+          imageFileSnapshot: imageFile,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 12));
+        setActiveEntryId(entry.id);
+        setInputQuery('');
+        setPendingImageFile(null);
+        setPendingImagePreview(null);
+        return;
+      }
+
       const entry: SolvedEntry = {
         id: `llm_${Date.now()}`,
         query: queryText,
         attachmentName,
         imagePreviewUrl,
         source: 'llm',
-        providerLabel: `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} · Local MILP`,
+        providerLabel:
+          llmRes.kind === 'chat'
+            ? `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} · Chat`
+            : `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} · Local MILP`,
         llmResult: llmRes,
         uploadedSheetsSnapshot: sheets,
         imageFileSnapshot: imageFile,
@@ -857,7 +1091,30 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
         ? 'Giải bài toán tối ưu từ bảng dữ liệu đính kèm'
         : 'Solve optimization problem from attached table');
 
-    // 1. Direct LLM route if forced, routingMode === 'always', or Vision image attached
+    // 1. Check local agent first (except when forced or Vision image is attached) so batch chapters & exact DB models run 0-token
+    let localReply: AgentReply | null = null;
+    if (!forceLLM && !activeImage) {
+      localReply = runLocalAgentQuery(effectiveQuery, problems, activeSheets);
+      if (localReply.kind === 'batch') {
+        const entry: SolvedEntry = {
+          id: `loc_${Date.now()}`,
+          query: effectiveQuery,
+          attachmentName: overrideAttachmentName ?? attachedFileName ?? undefined,
+          imagePreviewUrl: activePreview,
+          source: 'local',
+          providerLabel: 'Local 0-Token Batch',
+          reply: localReply,
+          uploadedSheetsSnapshot: activeSheets,
+          imageFileSnapshot: activeImage,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 12));
+        setActiveEntryId(entry.id);
+        setInputQuery('');
+        return;
+      }
+    }
+
+    // 2. Direct LLM route if forced, routingMode === 'always', or Vision image attached
     if (forceLLM || (llmReady && (llmConfig.routingMode === 'always' || activeImage))) {
       await runLLMSolve(
         effectiveQuery,
@@ -869,11 +1126,15 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
       return;
     }
 
-    // 2. Run local 0-token agent first
-    const localReply = runLocalAgentQuery(effectiveQuery, problems, activeSheets);
-    const localSolved = Boolean(localReply.customSolution || localReply.matchedProblemId);
+    // 3. Evaluate local reply (computing it if we didn't above)
+    const resolvedLocal = localReply ?? runLocalAgentQuery(effectiveQuery, problems, activeSheets);
+    const localSolved = Boolean(
+      resolvedLocal.customSolution ||
+        resolvedLocal.matchedProblemId ||
+        (resolvedLocal.batchItems && resolvedLocal.batchItems.length > 0)
+    );
 
-    // If local didn't solve it AND LLM is configured in auto mode -> call LLM!
+    // If local didn't solve it (either chat or out-of-DB fallback) AND LLM is configured in auto mode -> let LLM respond smartly!
     if (!localSolved && llmReady && llmConfig.routingMode === 'auto') {
       await runLLMSolve(
         effectiveQuery,
@@ -891,8 +1152,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
       attachmentName: overrideAttachmentName ?? attachedFileName ?? undefined,
       imagePreviewUrl: activePreview,
       source: 'local',
-      providerLabel: 'Local 0-Token',
-      reply: localReply,
+      providerLabel: resolvedLocal.kind === 'chat' ? 'SolverAI' : 'Local 0-Token',
+      reply: resolvedLocal,
       uploadedSheetsSnapshot: activeSheets,
       imageFileSnapshot: activeImage,
     };
@@ -1287,6 +1548,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     return { tMap, sMap, sol: activeMatchedProblem.solve(tMap, sMap) };
   }, [activeMatchedProblem]);
 
+  const activeBatchItems = activeEntry?.reply?.batchItems ?? null;
+
   const activeSolution =
     activeEntry?.llmResult?.solution ??
     activeEntry?.reply?.customSolution ??
@@ -1294,13 +1557,18 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
     null;
 
   const activeExportTitle =
-    activeEntry?.llmResult?.formulated.title ??
+    activeEntry?.llmResult?.formulated?.title ??
     (activeMatchedProblem
       ? `${activeMatchedProblem.code}_${activeMatchedProblem.titleVi}`
       : activeEntry?.query.slice(0, 36) || 'Ket_Qua_Toi_Uu');
 
   const activeExplanationText =
     activeEntry?.llmResult?.messageVi ?? activeEntry?.reply?.messageVi ?? '';
+
+  const showSetupLlmBanner =
+    !llmReady &&
+    activeEntry?.source === 'local' &&
+    activeEntry?.reply?.kind === 'fallback';
 
   const samples = lang === 'vi' ? SAMPLE_PROMPTS_VI : SAMPLE_PROMPTS_EN;
 
@@ -1575,7 +1843,21 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                 </div>
               )}
 
-              {activeSolution ? (
+              {activeBatchItems && activeBatchItems.length > 0 ? (
+                <BatchResultsCard
+                  title={
+                    activeEntry?.reply?.batchTitle ??
+                    (lang === 'vi'
+                      ? `Tổng hợp ${activeBatchItems.length} bài tối ưu`
+                      : `Combined ${activeBatchItems.length} Optimization Models`)
+                  }
+                  items={activeBatchItems}
+                  chapters={activeEntry?.reply?.batchChapters ?? [70]}
+                  lang={lang}
+                  engineBadge={activeEntry?.providerLabel}
+                  onJumpToProblem={onJumpToProblem}
+                />
+              ) : activeSolution ? (
                 <SolutionTablesCard
                   title={activeExportTitle}
                   solution={activeSolution}
@@ -1588,8 +1870,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                       : undefined
                   }
                   onEditInBuilder={
-                    activeEntry.llmResult
-                      ? () => loadFormulatedIntoBuilder(activeEntry.llmResult!.formulated)
+                    activeEntry.llmResult?.formulated
+                      ? () => loadFormulatedIntoBuilder(activeEntry.llmResult!.formulated!)
                       : undefined
                   }
                   onRetryWithLLM={
@@ -1605,16 +1887,16 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                       : undefined
                   }
                   onExportTemplate={
-                    activeEntry.llmResult
+                    activeEntry.llmResult?.problemSpec && activeEntry.llmResult?.solution
                       ? () =>
                           exportPracticeTemplateToExcel(
-                            activeEntry.llmResult!.problemSpec,
+                            activeEntry.llmResult!.problemSpec!,
                             {
                               model_coefficients:
-                                activeEntry.llmResult!.problemSpec.tables[0]?.values ?? [],
+                                activeEntry.llmResult!.problemSpec!.tables[0]?.values ?? [],
                             },
                             {},
-                            activeEntry.llmResult!.solution
+                            activeEntry.llmResult!.solution!
                           )
                       : activeMatchedProblem &&
                         activeMatchedTablesAndScalars &&
@@ -1629,7 +1911,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                       : undefined
                   }
                   onExportExcel={() => {
-                    if (activeEntry.llmResult) {
+                    if (activeEntry.llmResult?.problemSpec && activeEntry.llmResult?.solution) {
                       exportProblemToExcel(
                         activeEntry.llmResult.problemSpec,
                         {
@@ -1661,7 +1943,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
                 />
               ) : (
                 <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  {!llmReady && (
+                  {showSetupLlmBanner && (
                     <div
                       className="info-banner"
                       style={{

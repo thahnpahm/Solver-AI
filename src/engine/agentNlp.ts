@@ -2,12 +2,24 @@ import type { ExcelGuide, ProblemSpec, SolutionResult, VariableResult } from '..
 import { buildConstraintChecks, solveMILP } from './milpSolver.ts';
 import type { MILPConstraint, MILPVariable } from './milpSolver.ts';
 
+export interface BatchSolvedItem {
+  problem: ProblemSpec;
+  tables: Record<string, number[][]>;
+  scalars: Record<string, number>;
+  solution: SolutionResult;
+}
+
 export interface AgentReply {
+  kind?: 'problem' | 'batch' | 'chat' | 'fallback';
   messageVi: string;
   matchedProblemId?: string;
   customSolution?: SolutionResult;
   customExcelGuide?: ExcelGuide;
   suggestedProblemIds?: string[];
+  batchTitle?: string;
+  batchChapters?: number[];
+  batchPreferTemplate?: boolean;
+  batchItems?: BatchSolvedItem[];
 }
 
 function normalizeVi(text: string): string {
@@ -139,6 +151,197 @@ const PROBLEM_KEYWORD_MAP: Array<{ idPrefix: string; keywords: string[]; weight?
   { idPrefix: 'ch71-p9', keywords: ['50,000 loan', '7, 13, 19', 'tang 500 moi 6 thang'] },
 ];
 
+const CHAPTER_WORD_PATTERN = '(?:chuong|chapter|chapeter|chaper|chpter|ch\\.?)';
+
+const STOPWORDS = new Set<string>([
+  'toi', 'ban', 'cho', 'cua', 'mot', 'cac', 'nay', 'kia', 'lam', 'giup', 'hoi',
+  'giai', 'bai', 'tap', 'chuong', 'chapter', 'chapeter', 'chaper', 'chpter',
+  'file', 'ket', 'qua', 'tinh', 'the', 'nao', 'khong', 'duoc', 'voi', 'hay',
+  'muon', 'biet', 'noi', 'nhan', 'thu', 'khac', 'day', 'vay', 'sao', 'qua',
+  'rat', 'nhu', 'trong', 'ngoai', 'tren', 'duoi', 'den', 'vao', 'lai', 'roi',
+  'chua', 'dang', 'thi', 'hoac', 'neu', 'nhung', 'chi', 'moi', 'tat', 'het',
+  'toan', 'gop', 'hom', 'troi', 'dep', 'vui', 'buon', 'test', 'xem', 'xong',
+  'chao', 'xin', 'cam', 'nhe', 'nha', 'minh', 'anh', 'chi', 'em', 'ong', 'ba',
+  'and', 'for', 'with', 'this', 'that', 'from', 'have', 'what', 'how', 'can',
+  'you', 'are', 'all', 'solve', 'problem', 'problems', 'please', 'help', 'make',
+  'want', 'need', 'into', 'one', 'combine', 'combined', 'merge', 'find', 'give',
+  'show', 'answer', 'answers', 'result', 'results', 'table', 'excel', 'sheet',
+  'using', 'use', 'per', 'each', 'unit', 'units', 'total', 'model', 'models',
+]);
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesKeywordSafely(norm: string, kw: string): boolean {
+  if (/^[a-z0-9\s.-]+$/.test(kw)) {
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(kw)}(?:$|[^a-z0-9])`);
+    return re.test(norm);
+  }
+  return norm.includes(kw);
+}
+
+export function solveChaptersBatch(
+  chapters: number[],
+  allProblems: ProblemSpec[],
+  preferTemplate = false
+): AgentReply {
+  const uniqueChapters = Array.from(new Set(chapters))
+    .filter((c) => c === 68 || c === 69 || c === 70 || c === 71)
+    .sort((a, b) => a - b);
+
+  const selectedProblems = allProblems.filter((p) => uniqueChapters.includes(p.chapter));
+  const batchItems: BatchSolvedItem[] = selectedProblems.map((problem) => {
+    const { tables, scalars } = getDefaultInputs(problem);
+    const solution = problem.solve(tables, scalars);
+    return { problem, tables, scalars, solution };
+  });
+
+  const optimalCount = batchItems.filter((it) => it.solution.status === 'optimal').length;
+  const chLabel =
+    uniqueChapters.length === 4
+      ? 'Chương 68–71'
+      : uniqueChapters.map((c) => `Chương ${c}`).join(', ');
+  const batchTitle = `${chLabel} — Tất cả ${batchItems.length} bài tối ưu`;
+
+  const lines = batchItems.map((it) => {
+    const p = it.problem;
+    return `- **${p.code} (${p.titleVi})**: \`${it.solution.formattedObjective}\` (${it.solution.status.toUpperCase()})`;
+  });
+
+  const messageVi = [
+    `## ✅ Đã giải & tổng hợp ${batchItems.length} bài toán (${chLabel})`,
+    `- **Trạng thái:** \`${optimalCount}/${batchItems.length} OPTIMAL\` • **100% Local MILP Engine (0 API Token)**`,
+    `- **Xuất 1 file Excel tổng hợp:** Gồm sheet \`Summary\` và **${batchItems.length} sheet bài toán** (tổng **${batchItems.length + 1} sheets** trong cùng 1 file \`.xlsx\`).`,
+    '',
+    ...lines,
+  ].join('\n');
+
+  return {
+    kind: 'batch',
+    batchTitle,
+    batchChapters: uniqueChapters,
+    batchPreferTemplate: preferTemplate,
+    batchItems,
+    suggestedProblemIds: batchItems.slice(0, 6).map((it) => it.problem.id),
+    messageVi,
+  };
+}
+
+function trySolveBatchChapters(norm: string, allProblems: ProblemSpec[]): AgentReply | null {
+  const allCues =
+    /\b(tat ca|toan bo|toan chuong|ca chuong|het|all|gop|ket hop|1 file|mot file|tong hop|danh sach|full|nhieu bai|combine|merge|combined)\b/.test(
+      norm
+    );
+
+  const specificProb =
+    new RegExp(
+      `(?:bai tap|bai|prob\\.?|problem|\\bp)\\s*\\d+[ab]?\\b`
+    ).test(norm) ||
+    /(?:vi du|vd|example|ex\.?)\s*\d+[ab]?\b/.test(norm) ||
+    /\b(?:68|69|70|71)\.\d+[ab]?\b/.test(norm) ||
+    /\bch(?:68|69|70|71)-(?:ex|p)\d+[ab]?\b/.test(norm);
+
+  if (specificProb && !/\b(tat ca|toan bo|all|het|toan chuong|ca chuong)\b/.test(norm)) {
+    return null;
+  }
+
+  let chapters: number[] = [];
+  if (
+    /\b68\s*(?:-|den|to|va)\s*71\b/.test(norm) ||
+    /\b(4 chuong|bon chuong|four chapters|all chapters|tat ca cac chuong|tat ca chuong)\b/.test(
+      norm
+    )
+  ) {
+    chapters = [68, 69, 70, 71];
+  } else {
+    const chMatches = new Set<number>();
+    const chRegex = new RegExp(`${CHAPTER_WORD_PATTERN}\\s*(68|69|70|71)\\b`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = chRegex.exec(norm)) !== null) {
+      chMatches.add(Number(m[1]));
+    }
+    if (chMatches.size === 0 && allCues) {
+      const bareNums = norm.match(/\b(68|69|70|71)\b/g);
+      if (bareNums) {
+        for (const n of bareNums) chMatches.add(Number(n));
+      }
+    }
+    chapters = Array.from(chMatches).sort((a, b) => a - b);
+  }
+
+  if (chapters.length === 0) return null;
+  if (!allCues && chapters.length < 2 && specificProb) return null;
+
+  // Trigger when explicit batch cues exist, multiple chapters are requested, or user asks to solve/view a whole chapter
+  if (!allCues && chapters.length === 1) {
+    const standaloneChapter = new RegExp(
+      `^(?:giai|solve|xem|lam|cho toi|ket qua|tong hop)?\\s*${CHAPTER_WORD_PATTERN}\\s*(68|69|70|71)\\s*$`
+    ).test(norm);
+    const solveWholeChapter =
+      /\b(giai|solve|xem|lam|ket qua|tong hop|danh sach|export|excel|file)\b/.test(norm) &&
+      !/(?:^|\b)(?:hom qua|hom nay|la gi|what is)\b/.test(norm);
+    if (!standaloneChapter && !solveWholeChapter) return null;
+  }
+
+  const preferTemplate =
+    /\b(mau|template|blank|trong|tu dien)\b/.test(norm) &&
+    !/\b(ket qua|bai giai|solution|dap an)\b/.test(norm);
+
+  return solveChaptersBatch(chapters, allProblems, preferTemplate);
+}
+
+function looksLikeOptimizationProblem(norm: string): boolean {
+  const numbers = norm.match(/\d+(?:[.,]\d+)?/g) ?? [];
+  const orKeywords =
+    /\b(toi da|toi thieu|maximize|minimize|max|min|loi nhuan|chi phi|rang buoc|ngan sach|san xuat|van tai|xep ca|nhan vien|vay|lai suat|du an|npv|dau tu|phan bo|nguyen lieu|gio cong|may moc|cong suat|chi phi van chuyen|profit|cost|budget|supply|demand|capacity|hours|machine|produce|ship|invest|loan|constraint|linear|integer|binary|optimal)\b/.test(
+      norm
+    );
+  const mathOps = /<=|>=|±|\$|%/.test(norm);
+  if (numbers.length >= 2 && (orKeywords || mathOps)) return true;
+  if (numbers.length >= 3) return true;
+  return orKeywords && numbers.length >= 1;
+}
+
+function tryHandleCasualChat(norm: string, hasUploadedSheets: boolean): AgentReply | null {
+  if (hasUploadedSheets) return null;
+  if (!norm) return null;
+
+  const isGreeting =
+    /^(?:xin chao|chao(?: ban| ad| bot| ai| solverai)?|hello|hi|hey|alo|good morning|good afternoon|good evening)(?:[!.,?\s].*)?$/.test(
+      norm
+    ) && !looksLikeOptimizationProblem(norm);
+
+  const isThanksOrAck =
+    /^(?:cam on(?: ban| nhieu)?|thank(?:s| you)?|ok|oke|okay|duoc roi|tot qua|tuyet voi|hay qua|gioi qua|bye|tam biet)(?:[!.,?\s].*)?$/.test(
+      norm
+    );
+
+  const isHelpOrIdentity =
+    /\b(ban la ai|may la ai|ten gi|ban lam duoc gi|co the lam gi|huong dan su dung|cach dung|who are you|what can you do|how to use)\b/.test(
+      norm
+    ) && !looksLikeOptimizationProblem(norm);
+
+  if (isGreeting || isThanksOrAck || isHelpOrIdentity) {
+    return {
+      kind: 'chat',
+      messageVi: [
+        '## 👋 Chào bạn! Tôi là **SolverAI**',
+        isThanksOrAck
+          ? 'Rất vui được hỗ trợ bạn! Khi nào cần giải bài toán tối ưu nào, cứ nhắn cho tôi nhé.'
+          : 'Tôi chuyên giải các bài toán **Quy hoạch Tuyến tính / Nguyên / Nhị phân (LP/MILP)** trong Wayne Winston (Chương 68–71) và bài toán mới từ mô tả, file Excel hoặc ảnh.',
+        '',
+        '### 💡 Một số câu lệnh bạn có thể thử:',
+        '- **Giải cả chương & gộp 1 file Excel:** `"Giải và cho tôi kết quả của tất cả bài chapter 70 và kết hợp vào 1 file"`',
+        '- **Tra cứu bài cụ thể:** `"Chương 68 bài 5"`, `"SEND + MORE = MONEY"`, `"Vận tải nước California"`',
+        '- **Nhập bài toán mới (số liệu tự do):** `"Vay 25000 USD lãi suất 9%/năm trong 36 tháng"` hoặc kéo thả file `.xlsx` / dán ảnh (`Ctrl+V`)',
+      ].join('\n'),
+    };
+  }
+
+  return null;
+}
+
 function matchExplicitChapterProblem(norm: string, allProblems: ProblemSpec[]): ProblemSpec | undefined {
   // Direct ID match e.g. "ch68-p5", "ch70-p1a", "ch71-ex2"
   for (const p of allProblems) {
@@ -147,7 +350,7 @@ function matchExplicitChapterProblem(norm: string, allProblems: ProblemSpec[]): 
 
   // Pattern 1: "chuong 68 bai 5", "ch 70 bai 1a", "chapter 69 problem 4", "ch71 vd 2", "chuong 71 vi du 1"
   const chFirstEx = norm.match(
-    /(?:chuong|chapter|ch\.?)\s*(68|69|70|71)\s*(?:[-:,]?\s*)?(?:vi du|vd|example|ex\.?)\s*(\d+)/
+    new RegExp(`${CHAPTER_WORD_PATTERN}\\s*(68|69|70|71)\\s*(?:[-:,]?\\s*)?(?:vi du|vd|example|ex\\.?)\\s*(\\d+)`)
   );
   if (chFirstEx) {
     const ch = Number(chFirstEx[1]);
@@ -160,7 +363,7 @@ function matchExplicitChapterProblem(norm: string, allProblems: ProblemSpec[]): 
   }
 
   const chFirstProb = norm.match(
-    /(?:chuong|chapter|ch\.?)\s*(68|69|70|71)\s*(?:[-:,]?\s*)?(?:bai tap|bai|prob\.?|problem|p)\s*(\d+[ab]?)/
+    new RegExp(`${CHAPTER_WORD_PATTERN}\\s*(68|69|70|71)\\s*(?:[-:,]?\\s*)?(?:bai tap|bai|prob\\.?|problem|p)\\s*(\\d+[ab]?)`)
   );
   if (chFirstProb) {
     const ch = Number(chFirstProb[1]);
@@ -174,7 +377,7 @@ function matchExplicitChapterProblem(norm: string, allProblems: ProblemSpec[]): 
 
   // Pattern 2: reversed order e.g. "bai 5 chuong 68", "vi du 2 chuong 71"
   const probFirst = norm.match(
-    /(?:bai tap|bai|prob\.?|problem)\s*(\d+[ab]?)\s*(?:cua\s*)?(?:chuong|chapter|ch\.?)\s*(68|69|70|71)/
+    new RegExp(`(?:bai tap|bai|prob\\.?|problem)\\s*(\\d+[ab]?)\\s*(?:cua\\s*)?${CHAPTER_WORD_PATTERN}\\s*(68|69|70|71)`)
   );
   if (probFirst) {
     const pCode = probFirst[1];
@@ -184,7 +387,7 @@ function matchExplicitChapterProblem(norm: string, allProblems: ProblemSpec[]): 
   }
 
   const exFirst = norm.match(
-    /(?:vi du|vd|example|ex\.?)\s*(\d+)\s*(?:cua\s*)?(?:chuong|chapter|ch\.?)\s*(68|69|70|71)/
+    new RegExp(`(?:vi du|vd|example|ex\\.?)\\s*(\\d+)\\s*(?:cua\\s*)?${CHAPTER_WORD_PATTERN}\\s*(68|69|70|71)`)
   );
   if (exFirst) {
     const exNum = exFirst[1];
@@ -209,42 +412,63 @@ function matchExplicitChapterProblem(norm: string, allProblems: ProblemSpec[]): 
   return undefined;
 }
 
+interface ScoredProblem {
+  problem: ProblemSpec;
+  score: number;
+  strongHit: boolean;
+  domainTokenHits: number;
+}
+
 function scoreProblemsByKeywords(
   norm: string,
   allProblems: ProblemSpec[]
-): Array<{ problem: ProblemSpec; score: number }> {
-  const tokens = norm.split(/[^a-z0-9+%]+/).filter((w) => w.length >= 2);
-  const scored: Array<{ problem: ProblemSpec; score: number }> = [];
+): ScoredProblem[] {
+  const rawTokens = norm.split(/[^a-z0-9+%]+/).filter((w) => w.length >= 3);
+  const meaningfulTokens = Array.from(
+    new Set(rawTokens.filter((tok) => !STOPWORDS.has(tok) && !/^(68|69|70|71)$/.test(tok)))
+  );
+  const scored: ScoredProblem[] = [];
 
   for (const p of allProblems) {
     let score = 0;
+    let strongHit = false;
+    let domainTokenHits = 0;
     const pIdLow = p.id.toLowerCase();
 
     for (const entry of PROBLEM_KEYWORD_MAP) {
       if (pIdLow === entry.idPrefix || pIdLow.startsWith(entry.idPrefix)) {
         for (const kw of entry.keywords) {
-          if (norm.includes(kw)) {
+          if (matchesKeywordSafely(norm, kw)) {
+            strongHit = true;
             score += 12 + kw.length * 0.5;
           }
         }
       }
     }
 
-    const haystack = normalizeVi(
+    const haystackNorm = normalizeVi(
       `${p.code} ${p.titleVi} ${p.titleEn} ${p.summaryVi} ${p.summaryEn}`
     );
-    for (const tok of tokens) {
-      if (tok.length >= 3 && haystack.includes(tok)) {
-        score += 2.0;
+    const haystackWords = new Set(
+      haystackNorm.split(/[^a-z0-9+%]+/).filter((w) => w.length >= 2)
+    );
+    for (const tok of meaningfulTokens) {
+      if (haystackWords.has(tok)) {
+        domainTokenHits++;
+        score += 2.5;
       }
     }
 
-    if (norm.includes(`chuong ${p.chapter}`) || norm.includes(`chapter ${p.chapter}`)) {
-      score += 4.0;
+    // Chapter hint only acts as tie-breaker when there is already a real keyword/domain hit
+    if (
+      (strongHit || domainTokenHits >= 1) &&
+      new RegExp(`${CHAPTER_WORD_PATTERN}\\s*${p.chapter}\\b`).test(norm)
+    ) {
+      score += 2.0;
     }
 
     if (score > 0) {
-      scored.push({ problem: p, score });
+      scored.push({ problem: p, score, strongHit, domainTokenHits });
     }
   }
 
@@ -972,6 +1196,7 @@ export function runLocalAgentQuery(
     const wfSheet = trySolveCustomWorkforce(trimmed, norm, uploadedSheets);
     if (wfSheet) {
       return {
+        kind: 'problem',
         messageVi: wfSheet.messageVi,
         customSolution: wfSheet.solution,
         customExcelGuide: wfSheet.guide,
@@ -981,6 +1206,7 @@ export function runLocalAgentQuery(
     const knapSheet = trySolveCustomKnapsack(trimmed, norm, uploadedSheets);
     if (knapSheet) {
       return {
+        kind: 'problem',
         messageVi: knapSheet.messageVi,
         customSolution: knapSheet.solution,
         customExcelGuide: knapSheet.guide,
@@ -989,7 +1215,13 @@ export function runLocalAgentQuery(
     }
   }
 
-  // 2. Explicit chapter/problem reference (e.g. "chương 68 bài 5", "Ex 71.2", "ch70-p3")
+  // 2. Batch chapter requests ("giai tat ca bai chapeter 70 va ket hop vao 1 file", "all chapters 68-71", etc.)
+  const batchReply = trySolveBatchChapters(norm, allProblems);
+  if (batchReply) {
+    return batchReply;
+  }
+
+  // 3. Explicit chapter/problem reference (e.g. "chương 68 bài 5", "Ex 71.2", "ch70-p3")
   if (explicitMatch) {
     const { tables, scalars } = getDefaultInputs(explicitMatch);
     const sol = explicitMatch.solve(tables, scalars);
@@ -998,6 +1230,7 @@ export function runLocalAgentQuery(
       .slice(0, 4)
       .map((p) => p.id);
     return {
+      kind: 'problem',
       matchedProblemId: explicitMatch.id,
       customSolution: sol,
       customExcelGuide: explicitMatch.excelGuide,
@@ -1006,16 +1239,23 @@ export function runLocalAgentQuery(
     };
   }
 
-  // 3. Check custom Coin Change (handles both 92 cents -> ch70-p6 AND custom e.g. 87 xu!)
-  const coinReply = trySolveCustomCoinChange(norm, allProblems);
-  if (coinReply) {
-    return coinReply;
+  // 4. Casual chat / greeting / identity guard (never falsely snap to a textbook problem!)
+  const casualReply = tryHandleCasualChat(norm, hasUploadedSheets);
+  if (casualReply) {
+    return casualReply;
   }
 
-  // 4. Check Custom 7-Day Workforce Scheduling when user gives 7 daily demand numbers
+  // 5. Check custom Coin Change (handles both 92 cents -> ch70-p6 AND custom e.g. 87 xu!)
+  const coinReply = trySolveCustomCoinChange(norm, allProblems);
+  if (coinReply) {
+    return { ...coinReply, kind: 'problem' };
+  }
+
+  // 6. Check Custom 7-Day Workforce Scheduling when user gives 7 daily demand numbers
   const customWf = trySolveCustomWorkforce(trimmed, norm, uploadedSheets);
   if (customWf) {
     return {
+      kind: 'problem',
       messageVi: customWf.messageVi,
       customSolution: customWf.solution,
       customExcelGuide: customWf.guide,
@@ -1023,10 +1263,11 @@ export function runLocalAgentQuery(
     };
   }
 
-  // 5. Check Custom Knapsack with inline pairs e.g. "(14,12), (17,6)"
+  // 7. Check Custom Knapsack with inline pairs e.g. "(14,12), (17,6)"
   const customKnap = trySolveCustomKnapsack(trimmed, norm, uploadedSheets);
   if (customKnap) {
     return {
+      kind: 'problem',
       messageVi: customKnap.messageVi,
       customSolution: customKnap.solution,
       customExcelGuide: customKnap.guide,
@@ -1034,11 +1275,10 @@ export function runLocalAgentQuery(
     };
   }
 
-  // 6. Score textbook problems by semantic keywords ("Pine Valley", "SEND + MORE = MONEY", "Blair", "thẻ tín dụng 18%", "vận tải California", "nghỉ hưu", etc.)
+  // 8. Score textbook problems by semantic keywords with strict confidence gating
   const scored = scoreProblemsByKeywords(norm, allProblems);
 
-  // Check Custom Loan BEFORE weak keyword matches, so custom loan queries like "vay 200,000 lãi suất 7.5% trong 36 tháng" solve dynamically!
-  // Meanwhile strong textbook matches (score >= 12, e.g. "PMT by Solver", "1,037.03", "thẻ tín dụng 18%", "balloon 300,000") go to the textbook problem unless custom numbers differ.
+  // Check Custom Loan BEFORE keyword matches, so custom loan queries like "vay 200,000 lãi suất 7.5% trong 36 tháng" solve dynamically!
   const customLoan = trySolveCustomLoan(trimmed, norm);
   const textbookLoanIds = [
     'finmathsolver',
@@ -1065,6 +1305,7 @@ export function runLocalAgentQuery(
     customLoan.months === 10;
   if (customLoan && !hasTextbookLoanId && !isEx71_1Exact) {
     return {
+      kind: 'problem',
       messageVi: customLoan.messageVi,
       customSolution: customLoan.solution,
       customExcelGuide: customLoan.guide,
@@ -1072,14 +1313,22 @@ export function runLocalAgentQuery(
     };
   }
 
-  if (scored.length > 0 && scored[0].score >= 4) {
-    const best = scored[0].problem;
+  const topMatch = scored[0];
+  const secondScore = scored[1]?.score ?? 0;
+  const highConfidenceMatch =
+    topMatch !== undefined &&
+    (topMatch.strongHit ||
+      (topMatch.domainTokenHits >= 2 &&
+        topMatch.score >= 8 &&
+        (scored.length === 1 || topMatch.score >= secondScore + 2 || topMatch.score >= 12)));
+
+  if (highConfidenceMatch) {
+    const best = topMatch.problem;
     const { tables, scalars } = getDefaultInputs(best);
     const sol = best.solve(tables, scalars);
-    const suggestions = scored
-      .slice(1, 5)
-      .map((s) => s.problem.id);
+    const suggestions = scored.slice(1, 5).map((s) => s.problem.id);
     return {
+      kind: 'problem',
       matchedProblemId: best.id,
       customSolution: sol,
       customExcelGuide: best.excelGuide,
@@ -1093,6 +1342,7 @@ export function runLocalAgentQuery(
 
   if (customLoan) {
     return {
+      kind: 'problem',
       messageVi: customLoan.messageVi,
       customSolution: customLoan.solution,
       customExcelGuide: customLoan.guide,
@@ -1100,26 +1350,40 @@ export function runLocalAgentQuery(
     };
   }
 
-  // 7. Helpful fallback overview with clickable/sample query ideas (0 API tokens!)
+  // 9. Smart distinction between non-problem chat vs out-of-database optimization problem
+  if (!hasUploadedSheets && !looksLikeOptimizationProblem(norm)) {
+    return {
+      kind: 'chat',
+      messageVi: [
+        'Tin nhắn của bạn chưa giống một đề bài toán tối ưu cụ thể (LP/MILP) nên tôi **không tự ép** sang bài mẫu nào trong sách.',
+        '',
+        'Nếu bạn muốn tôi giải bài, hãy thử một trong các cách sau:',
+        '- **Giải cả chương vào 1 file Excel:** `"Giải tất cả bài chapter 70 và kết hợp vào 1 file"`',
+        '- **Tìm bài cụ thể:** `"Chương 68 bài 5"`, `"SEND + MORE = MONEY"`, `"Pine Valley"`',
+        '- **Nhập đề toán có số liệu:** Ví dụ `"Vay 250,000 lãi suất 7.2% trong 60 tháng"` hoặc đính kèm file `.xlsx` / ảnh chụp đề bài.',
+      ].join('\n'),
+    };
+  }
+
+  // 10. Real optimization prompt outside the 39 textbook models (triggers LLM in auto mode or prompts user to set up LLM / Manual Table)
   const defaultSuggestions = allProblems.slice(0, 6).map((p) => p.id);
   const messageVi = [
     '## 🤖 Trợ lý AI Tối ưu hóa Nội bộ (Zero-Token MILP Engine)',
     'Tôi giải trực tiếp các bài toán **Quy hoạch Tuyến tính, Nguyên & Nhị phân (Chương 68–71)** ngay trên trình duyệt mà **không tốn bất kỳ API token nào**.',
     '',
     '### 💡 Bạn có thể hỏi ngay bằng Tiếng Việt hoặc Tiếng Anh:',
+    '- **Giải trọn bộ cả chương → 1 file Excel:**',
+    '  - `"Giải tất cả bài chapter 70 và kết hợp vào 1 file"`',
     '- **Tra cứu & giải bài tập sách giáo khoa:**',
-    '  - `"Chương 68 bài 5"` hoặc `"Pine Valley Credit Union"`',
-    '  - `"Vận tải California"` hoặc `"Drug distribution $90,000"`',
-    '  - `"SEND + MORE = MONEY"` hoặc `"Đổi 92 cents"` hoặc `"36 cuốn sách"`',
-    '  - `"Kế hoạch nghỉ hưu 60 năm"`, `"Blair"`, hoặc `"Thẻ tín dụng 18%"`',
-    '- **Tự tạo bài toán mới với số liệu bất kỳ (giải MILP trực tiếp):**',
-    '  - *Nhân sự 7 ngày:* `"Lập lịch nhân viên 7 ngày với nhu cầu: 15, 13, 15, 17, 9, 10, 16"`',
-    '  - *Khoản vay / Trả góp:* `"Vay 250,000 lãi suất 7.2% trong 60 tháng"`',
-    '  - *Đổi tiền xu:* `"Đổi 87 xu ít đồng nhất"`',
-    '  - *Ngân sách dự án / File Excel:* Đính kèm file `.xlsx` hoặc nhập `"Ngân sách 50, dự án: (14, 12), (17, 6), (25, 20), (30, 28)"`',
+    '  - `"Chương 68 bài 5"`, `"Pine Valley Credit Union"`, `"Vận tải California"`, `"SEND + MORE = MONEY"`',
+    '- **Tự tạo bài toán mới với số liệu bất kỳ:**',
+    '  - `"Lập lịch nhân viên 7 ngày với nhu cầu: 15, 13, 15, 17, 9, 10, 16"`',
+    '  - `"Vay 250,000 lãi suất 7.2% trong 60 tháng"`',
+    '  - `"Đổi 87 xu ít đồng nhất"` hoặc `"Ngân sách 50, dự án: (14, 12), (17, 6), (25, 20), (30, 28)"`',
   ].join('\n');
 
   return {
+    kind: 'fallback',
     messageVi,
     suggestedProblemIds: defaultSuggestions,
   };

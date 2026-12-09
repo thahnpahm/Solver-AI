@@ -408,15 +408,38 @@ export function buildPracticeTemplateWorkbook(
   return wb;
 }
 
-export function exportPracticeTemplateToExcel(
-  problem: ProblemSpec,
-  tables: Record<string, number[][]>,
-  scalars: Record<string, number>,
-  solution: SolutionResult
-): void {
-  const wb = buildPracticeTemplateWorkbook(problem, tables, scalars, solution);
-  const fileName = `${problem.id}_template.xlsx`;
+export interface BatchExportItem {
+  problem: ProblemSpec;
+  tables: Record<string, number[][]>;
+  scalars: Record<string, number>;
+  solution: SolutionResult;
+}
 
+function makeUniqueSheetName(raw: string, used: Set<string>): string {
+  const cleaned = raw
+    .replace(/[:\\/?*[\]]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+  const base = cleaned || 'Sheet';
+  let candidate = base.slice(0, 31);
+  if (!used.has(candidate)) {
+    used.add(candidate);
+    return candidate;
+  }
+  let suffixNum = 2;
+  while (true) {
+    const suffix = `_${suffixNum}`;
+    const trimmed = base.slice(0, 31 - suffix.length) + suffix;
+    if (!used.has(trimmed)) {
+      used.add(trimmed);
+      return trimmed;
+    }
+    suffixNum++;
+  }
+}
+
+function triggerWorkbookDownload(wb: XLSX.WorkBook, fileName: string): void {
   if (typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
     const wbArray = xlsxLib.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
     const blob = new Blob([wbArray], {
@@ -436,6 +459,123 @@ export function exportPracticeTemplateToExcel(
   xlsxLib.writeFile(wb, fileName);
 }
 
+export function buildBatchWorkbook(
+  title: string,
+  items: BatchExportItem[],
+  mode: 'solution' | 'template' = 'solution'
+): XLSX.WorkBook {
+  const wb = xlsxLib.utils.book_new();
+  const usedSheetNames = new Set<string>(['Summary']);
+
+  const optimalCount = items.filter((it) => it.solution.status === 'optimal').length;
+  const allOkCount = items.filter(
+    (it) =>
+      it.solution.constraintChecks.length === 0 ||
+      it.solution.constraintChecks.every((c) => c.satisfied)
+  ).length;
+
+  const sheetPlans = items.map((it) => {
+    const rawName = `${it.problem.code}_${it.problem.id}`;
+    const sheetName = makeUniqueSheetName(rawName, usedSheetNames);
+    return { item: it, sheetName };
+  });
+
+  const summaryRows: Array<Array<string | number | null>> = [
+    [title],
+    [
+      mode === 'template'
+        ? 'Blank Practice Workbook (Changing cells = 0, write Excel Solver formulas)'
+        : 'Combined Optimal Solutions Workbook (Verified Local MILP Engine)',
+    ],
+    ['Total Models', items.length, 'Optimal', optimalCount, 'All Constraints OK', allOkCount],
+    [],
+    [
+      'Code',
+      'Chapter',
+      'Problem',
+      'Sheet',
+      'Status',
+      'Objective',
+      mode === 'template' ? 'Optimal Value (Fill via Solver)' : 'Optimal Value',
+      'Constraints',
+      'Target Cell',
+      'Changing Cells',
+      'Method',
+    ],
+  ];
+
+  for (const { item, sheetName } of sheetPlans) {
+    const { problem, solution } = item;
+    const okCons = solution.constraintChecks.filter((c) => c.satisfied).length;
+    const totalCons = solution.constraintChecks.length;
+    const g = problem.excelGuide;
+
+    summaryRows.push([
+      problem.code,
+      problem.chapter,
+      problem.titleVi,
+      sheetName,
+      solution.status.toUpperCase(),
+      solution.objectiveLabel || 'Objective',
+      mode === 'template' ? null : solution.formattedObjective,
+      totalCons > 0 ? `${okCons}/${totalCons} OK` : 'OK',
+      g.targetCell,
+      g.changingCells,
+      g.solverMethod,
+    ]);
+  }
+
+  const wsSummary = xlsxLib.utils.aoa_to_sheet(summaryRows);
+  wsSummary['!cols'] = [
+    { wch: 12 },
+    { wch: 9 },
+    { wch: 36 },
+    { wch: 20 },
+    { wch: 10 },
+    { wch: 28 },
+    { wch: 22 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 18 },
+    { wch: 14 },
+  ];
+  xlsxLib.utils.book_append_sheet(wb, wsSummary, 'Summary');
+
+  for (const { item, sheetName } of sheetPlans) {
+    const singleWb =
+      mode === 'template'
+        ? buildPracticeTemplateWorkbook(item.problem, item.tables, item.scalars, item.solution)
+        : buildProblemWorkbook(item.problem, item.tables, item.scalars, item.solution);
+    const firstSheetKey = mode === 'template' ? 'Practice_Model' : 'Model';
+    const ws = singleWb.Sheets[firstSheetKey] ?? singleWb.Sheets[singleWb.SheetNames[0]];
+    if (ws) {
+      xlsxLib.utils.book_append_sheet(wb, ws, sheetName);
+    }
+  }
+
+  return wb;
+}
+
+export function exportBatchWorkbookToExcel(
+  fileName: string,
+  title: string,
+  items: BatchExportItem[],
+  mode: 'solution' | 'template' = 'solution'
+): void {
+  const wb = buildBatchWorkbook(title, items, mode);
+  triggerWorkbookDownload(wb, fileName);
+}
+
+export function exportPracticeTemplateToExcel(
+  problem: ProblemSpec,
+  tables: Record<string, number[][]>,
+  scalars: Record<string, number>,
+  solution: SolutionResult
+): void {
+  const wb = buildPracticeTemplateWorkbook(problem, tables, scalars, solution);
+  triggerWorkbookDownload(wb, `${problem.id}_template.xlsx`);
+}
+
 /**
  * Exports the solved problem into a clean 2-sheet `.xlsx` file (`<problem.id>_solution.xlsx`)
  * and triggers an automatic browser download (or writes to disk if called in Node).
@@ -447,25 +587,7 @@ export function exportProblemToExcel(
   solution: SolutionResult
 ): void {
   const wb = buildProblemWorkbook(problem, tables, scalars, solution);
-  const fileName = `${problem.id}_solution.xlsx`;
-
-  if (typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
-    const wbArray = xlsxLib.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
-    const blob = new Blob([wbArray], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = fileName;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-    return;
-  }
-
-  xlsxLib.writeFile(wb, fileName);
+  triggerWorkbookDownload(wb, `${problem.id}_solution.xlsx`);
 }
 
 /**
