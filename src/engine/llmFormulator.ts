@@ -5,9 +5,22 @@ import type { MILPConstraint, MILPVariable, VarType } from './milpSolver.ts';
 export type LLMProviderId = 'gemini' | 'groq' | 'openrouter' | 'openai' | 'ollama';
 export type LLMRoutingMode = 'auto' | 'always' | 'local_only';
 
+export interface ApiKeyEntry {
+  id: string;
+  label: string;
+  key: string;
+  enabled: boolean;
+  cooldownUntil?: number;
+  lastError?: string;
+}
+
 export interface LLMConfig {
   provider: LLMProviderId;
-  apiKey: string;
+  apiKey: string; // synced with active key for backwards compatibility
+  apiKeys: ApiKeyEntry[]; // ordered key pool for the active provider
+  providerKeyPools?: Partial<Record<LLMProviderId, ApiKeyEntry[]>>;
+  activeKeyIndex: number;
+  autoRotateOnLimit: boolean;
   model: string;
   baseUrl: string;
   routingMode: LLMRoutingMode;
@@ -94,11 +107,137 @@ export const LLM_PROVIDER_PRESETS: Record<LLMProviderId, LLMProviderPreset> = {
 
 const STORAGE_KEY = 'solver_ai_llm_config';
 
+function makeKeyId(idx: number): string {
+  return `key_${idx + 1}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function sanitizeKeyEntries(
+  rawList: unknown,
+  legacySingleKey?: string
+): ApiKeyEntry[] {
+  const entries: ApiKeyEntry[] = [];
+  if (Array.isArray(rawList)) {
+    rawList.forEach((raw, idx) => {
+      if (!raw || typeof raw !== 'object') return;
+      const item = raw as Partial<ApiKeyEntry>;
+      const key = typeof item.key === 'string' ? item.key.trim() : '';
+      const label =
+        typeof item.label === 'string' && item.label.trim()
+          ? item.label.trim()
+          : `Key #${idx + 1}`;
+      const id =
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim()
+          : makeKeyId(idx);
+      const enabled = typeof item.enabled === 'boolean' ? item.enabled : true;
+      const cooldownUntil =
+        typeof item.cooldownUntil === 'number' && Number.isFinite(item.cooldownUntil)
+          ? item.cooldownUntil
+          : undefined;
+      const lastError =
+        typeof item.lastError === 'string' && item.lastError.trim()
+          ? item.lastError.trim()
+          : undefined;
+      entries.push({ id, label, key, enabled, cooldownUntil, lastError });
+    });
+  }
+
+  if (entries.length === 0) {
+    entries.push({
+      id: 'key_1',
+      label: 'Key #1',
+      key: typeof legacySingleKey === 'string' ? legacySingleKey.trim() : '',
+      enabled: true,
+    });
+  } else if (
+    entries.every((e) => !e.key) &&
+    typeof legacySingleKey === 'string' &&
+    legacySingleKey.trim()
+  ) {
+    entries[0] = { ...entries[0], key: legacySingleKey.trim() };
+  }
+
+  return entries;
+}
+
+export function normalizeLLMConfig(raw: Partial<LLMConfig>): LLMConfig {
+  const provider: LLMProviderId =
+    raw.provider && raw.provider in LLM_PROVIDER_PRESETS
+      ? raw.provider
+      : 'gemini';
+  const preset = LLM_PROVIDER_PRESETS[provider];
+  const routingMode: LLMRoutingMode =
+    raw.routingMode === 'always' ||
+    raw.routingMode === 'local_only' ||
+    raw.routingMode === 'auto'
+      ? raw.routingMode
+      : 'auto';
+
+  const legacyKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+  const apiKeys = sanitizeKeyEntries(raw.apiKeys, legacyKey);
+
+  const pools: Partial<Record<LLMProviderId, ApiKeyEntry[]>> = {};
+  if (raw.providerKeyPools && typeof raw.providerKeyPools === 'object') {
+    for (const pid of Object.keys(LLM_PROVIDER_PRESETS) as LLMProviderId[]) {
+      const poolList = raw.providerKeyPools[pid];
+      if (Array.isArray(poolList) && poolList.length > 0) {
+        pools[pid] = sanitizeKeyEntries(poolList);
+      }
+    }
+  }
+  pools[provider] = apiKeys.map((k) => ({ ...k }));
+
+  let activeKeyIndex =
+    typeof raw.activeKeyIndex === 'number' && Number.isInteger(raw.activeKeyIndex)
+      ? raw.activeKeyIndex
+      : 0;
+  if (activeKeyIndex < 0 || activeKeyIndex >= apiKeys.length) {
+    activeKeyIndex = 0;
+  }
+
+  // Prefer keeping apiKey synced with the active enabled key, or first enabled non-empty key
+  const activeCandidate = apiKeys[activeKeyIndex];
+  const firstEnabled = apiKeys.find((e) => e.enabled && e.key.trim().length > 0);
+  const syncedApiKey =
+    activeCandidate && activeCandidate.enabled && activeCandidate.key.trim()
+      ? activeCandidate.key.trim()
+      : firstEnabled?.key.trim() ?? legacyKey;
+
+  return {
+    provider,
+    apiKey: syncedApiKey,
+    apiKeys,
+    providerKeyPools: pools,
+    activeKeyIndex,
+    autoRotateOnLimit:
+      typeof raw.autoRotateOnLimit === 'boolean' ? raw.autoRotateOnLimit : true,
+    model:
+      typeof raw.model === 'string' && raw.model.trim()
+        ? raw.model.trim()
+        : preset.defaultModel,
+    baseUrl:
+      typeof raw.baseUrl === 'string' && raw.baseUrl.trim()
+        ? raw.baseUrl.trim().replace(/\/+$/, '')
+        : preset.baseUrl,
+    routingMode,
+  };
+}
+
 export function getDefaultLLMConfig(provider: LLMProviderId = 'gemini'): LLMConfig {
   const preset = LLM_PROVIDER_PRESETS[provider];
+  const initialKey: ApiKeyEntry = {
+    id: 'key_1',
+    label: 'Key #1',
+    key: '',
+    enabled: true,
+  };
   return {
     provider,
     apiKey: '',
+    apiKeys: [initialKey],
+    providerKeyPools: { [provider]: [{ ...initialKey }] },
+    activeKeyIndex: 0,
+    autoRotateOnLimit: true,
     model: preset.defaultModel,
     baseUrl: preset.baseUrl,
     routingMode: 'auto',
@@ -112,30 +251,7 @@ export function loadLLMConfig(): LLMConfig {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<LLMConfig>;
-    const provider: LLMProviderId =
-      parsed.provider && parsed.provider in LLM_PROVIDER_PRESETS
-        ? parsed.provider
-        : 'gemini';
-    const preset = LLM_PROVIDER_PRESETS[provider];
-    const routingMode: LLMRoutingMode =
-      parsed.routingMode === 'always' ||
-      parsed.routingMode === 'local_only' ||
-      parsed.routingMode === 'auto'
-        ? parsed.routingMode
-        : 'auto';
-    return {
-      provider,
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
-      model:
-        typeof parsed.model === 'string' && parsed.model.trim()
-          ? parsed.model.trim()
-          : preset.defaultModel,
-      baseUrl:
-        typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()
-          ? parsed.baseUrl.trim().replace(/\/+$/, '')
-          : preset.baseUrl,
-      routingMode,
-    };
+    return normalizeLLMConfig(parsed);
   } catch {
     return fallback;
   }
@@ -144,23 +260,93 @@ export function loadLLMConfig(): LLMConfig {
 export function saveLLMConfig(cfg: LLMConfig): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        ...cfg,
-        baseUrl: cfg.baseUrl.trim().replace(/\/+$/, ''),
-        model: cfg.model.trim(),
-      })
-    );
+    const normalized = normalizeLLMConfig(cfg);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // Ignore storage restriction in sandboxed iframes
   }
 }
 
+export function getEnabledKeys(
+  cfg: Pick<LLMConfig, 'apiKeys' | 'apiKey'>
+): Array<{ entry: ApiKeyEntry; index: number }> {
+  const list = Array.isArray(cfg.apiKeys) ? cfg.apiKeys : [];
+  const enabled: Array<{ entry: ApiKeyEntry; index: number }> = [];
+  list.forEach((entry, index) => {
+    if (entry.enabled && entry.key.trim().length > 0) {
+      enabled.push({ entry: { ...entry, key: entry.key.trim() }, index });
+    }
+  });
+  if (enabled.length === 0 && typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) {
+    enabled.push({
+      entry: {
+        id: 'key_1',
+        label: 'Key #1',
+        key: cfg.apiKey.trim(),
+        enabled: true,
+      },
+      index: 0,
+    });
+  }
+  return enabled;
+}
+
+export function getOrderedKeyCandidates(
+  cfg: LLMConfig,
+  now: number = Date.now()
+): Array<{ entry: ApiKeyEntry; index: number }> {
+  const enabled = getEnabledKeys(cfg);
+  if (enabled.length <= 1) return enabled;
+
+  const startPos = Math.max(0, cfg.activeKeyIndex);
+  // Rotate starting at activeKeyIndex wrapping around all indices
+  const rotated = [
+    ...enabled.filter((item) => item.index >= startPos),
+    ...enabled.filter((item) => item.index < startPos),
+  ];
+
+  const ready = rotated.filter(
+    (item) => !item.entry.cooldownUntil || item.entry.cooldownUntil <= now
+  );
+  const coolingDown = rotated.filter(
+    (item) => item.entry.cooldownUntil && item.entry.cooldownUntil > now
+  );
+  // Prefer active non-cooldown keys first, keep cooled-down keys as fallback in case all are in cooldown
+  return [...ready, ...coolingDown];
+}
+
+export function parseBulkApiKeys(rawText: string, existingCount = 0): ApiKeyEntry[] {
+  const tokens = rawText
+    .split(/[\r\n,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const seen = new Set<string>();
+  const out: ApiKeyEntry[] = [];
+  for (const token of tokens) {
+    if (seen.has(token)) continue;
+    seen.add(token);
+    const num = existingCount + out.length + 1;
+    out.push({
+      id: `key_${num}_${Math.random().toString(36).slice(2, 7)}`,
+      label: `Key #${num}`,
+      key: token,
+      enabled: true,
+    });
+  }
+  return out;
+}
+
+export function maskApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}***`;
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+
 export function isLLMConfigured(cfg: LLMConfig): boolean {
   if (cfg.routingMode === 'local_only') return false;
   if (cfg.provider === 'ollama') return cfg.baseUrl.trim().length > 0;
-  return cfg.apiKey.trim().length > 0;
+  return getEnabledKeys(cfg).length > 0;
 }
 
 export interface LLMFormulatedVar {
@@ -198,6 +384,8 @@ export interface LLMFormulateResult {
   problemSpec?: ProblemSpec;
   batchChapters?: number[];
   batchPreferTemplate?: boolean;
+  usedKeyLabel?: string;
+  rotatedFrom?: string[];
   messageVi: string;
 }
 
@@ -674,15 +862,79 @@ RULES FOR CASE 3:
 - Make sure all numbers are plain JSON numbers (never expressions like "40*60" — compute 2400).
 - For integer/binary word problems (people, shifts, shoes, desks, chairs, coins, yes/no projects), set "type": "integer" or "binary" accurately.`;
 
+class LLMRequestError extends Error {
+  status: number;
+  bodyText: string;
+  rotatable: boolean;
+  shortReason: string;
+  cooldownMs: number;
+
+  constructor(params: {
+    message: string;
+    status: number;
+    bodyText: string;
+    rotatable: boolean;
+    shortReason: string;
+    cooldownMs: number;
+  }) {
+    super(params.message);
+    this.name = 'LLMRequestError';
+    this.status = params.status;
+    this.bodyText = params.bodyText;
+    this.rotatable = params.rotatable;
+    this.shortReason = params.shortReason;
+    this.cooldownMs = params.cooldownMs;
+  }
+}
+
+function classifyHttpFailure(
+  status: number,
+  bodyText: string
+): { rotatable: boolean; shortReason: string; cooldownMs: number } {
+  const limitPattern =
+    /resource_exhausted|quota|rate.?limit|insufficient_quota|tokens?.?per|limit.?exceeded|billing|credit|api_key_invalid|expired|overloaded/i;
+
+  if (status === 429) {
+    return { rotatable: true, shortReason: '429 Hết lượt / Quota', cooldownMs: 60_000 };
+  }
+  if (status === 402) {
+    return { rotatable: true, shortReason: '402 Hết token / Credit', cooldownMs: 300_000 };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      rotatable: true,
+      shortReason: `${status} Key lỗi / Hết quyền`,
+      cooldownMs: 300_000,
+    };
+  }
+  if (status === 503) {
+    return { rotatable: true, shortReason: '503 Quá tải', cooldownMs: 60_000 };
+  }
+  if (limitPattern.test(bodyText)) {
+    const isBillingOrKey = /billing|credit|api_key_invalid|expired/i.test(bodyText);
+    return {
+      rotatable: true,
+      shortReason: isBillingOrKey ? `${status} Key/Billing hết hạn` : `${status} Hết quota/token`,
+      cooldownMs: isBillingOrKey ? 300_000 : 60_000,
+    };
+  }
+  return { rotatable: false, shortReason: `HTTP ${status}`, cooldownMs: 0 };
+}
+
 function buildFriendlyHttpError(status: number, bodyText: string, provider: LLMProviderId, lang: 'vi' | 'en'): string {
   if (status === 401 || status === 403) {
     return lang === 'vi'
       ? `API Key của ${LLM_PROVIDER_PRESETS[provider].name} không hợp lệ hoặc đã hết quyền (${status}). Hãy kiểm tra lại trong mục AI LLM.`
       : `${LLM_PROVIDER_PRESETS[provider].name} API key is invalid or unauthorized (${status}).`;
   }
+  if (status === 402) {
+    return lang === 'vi'
+      ? `API Key của ${LLM_PROVIDER_PRESETS[provider].name} đã hết credit / token (402).`
+      : `${LLM_PROVIDER_PRESETS[provider].name} key out of credits / tokens (402).`;
+  }
   if (status === 429) {
     return lang === 'vi'
-      ? `${LLM_PROVIDER_PRESETS[provider].name} đang bị giới hạn tốc độ / hết quota miễn phí (429). Hãy đợi vài giây hoặc đổi model/provider khác.`
+      ? `${LLM_PROVIDER_PRESETS[provider].name} đang bị giới hạn tốc độ / hết quota miễn phí (429). Hãy đợi vài giây hoặc đổi key/model khác.`
       : `${LLM_PROVIDER_PRESETS[provider].name} rate limit reached (429).`;
   }
   return lang === 'vi'
@@ -692,11 +944,12 @@ function buildFriendlyHttpError(status: number, bodyText: string, provider: LLMP
 
 async function callGemini(
   config: LLMConfig,
+  apiKey: string,
   userPrompt: string,
   imageFile?: File | null,
   lang: 'vi' | 'en' = 'vi'
 ): Promise<string> {
-  const url = `${config.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(config.apiKey.trim())}`;
+  const url = `${config.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
   const parts: Array<Record<string, unknown>> = [{ text: userPrompt }];
   if (imageFile) {
     const img = await fileToBase64(imageFile);
@@ -723,7 +976,13 @@ async function callGemini(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(buildFriendlyHttpError(res.status, errText, config.provider, lang));
+    const classified = classifyHttpFailure(res.status, errText);
+    throw new LLMRequestError({
+      message: buildFriendlyHttpError(res.status, errText, config.provider, lang),
+      status: res.status,
+      bodyText: errText,
+      ...classified,
+    });
   }
 
   const data = (await res.json()) as {
@@ -740,14 +999,15 @@ async function callGemini(
 
 async function callOpenAICompatible(
   config: LLMConfig,
+  apiKey: string,
   userPrompt: string,
   imageFile?: File | null,
   lang: 'vi' | 'en' = 'vi'
 ): Promise<string> {
   const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (config.apiKey.trim()) {
-    headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
   }
 
   const supportsVision = LLM_PROVIDER_PRESETS[config.provider].supportsVision;
@@ -787,7 +1047,13 @@ async function callOpenAICompatible(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(buildFriendlyHttpError(res.status, errText, config.provider, lang));
+    const classified = classifyHttpFailure(res.status, errText);
+    throw new LLMRequestError({
+      message: buildFriendlyHttpError(res.status, errText, config.provider, lang),
+      status: res.status,
+      bodyText: errText,
+      ...classified,
+    });
   }
 
   const data = (await res.json()) as {
@@ -808,8 +1074,9 @@ export async function formulateAndSolveWithLLM(params: {
   lang: 'vi' | 'en';
   uploadedSheets?: Record<string, Array<Array<string | number | null>>>;
   imageFile?: File | null;
+  onConfigChange?: (updated: LLMConfig) => void;
 }): Promise<LLMFormulateResult> {
-  const { config, query, lang, uploadedSheets, imageFile } = params;
+  const { config, query, lang, uploadedSheets, imageFile, onConfigChange } = params;
   if (!isLLMConfigured(config)) {
     throw new Error(
       lang === 'vi'
@@ -829,28 +1096,113 @@ export async function formulateAndSolveWithLLM(params: {
   }
   const userPrompt = promptParts.join('\n');
 
-  const rawJsonText =
-    config.provider === 'gemini'
-      ? await callGemini(config, userPrompt, imageFile, lang)
-      : await callOpenAICompatible(config, userPrompt, imageFile, lang);
+  if (config.provider === 'ollama') {
+    const rawJsonText = await callOpenAICompatible(config, '', userPrompt, imageFile, lang);
+    return parseAndSolveLLMJson(rawJsonText, lang);
+  }
 
-  return parseAndSolveLLMJson(rawJsonText, lang);
+  const normalized = normalizeLLMConfig(config);
+  const candidates = getOrderedKeyCandidates(normalized);
+  if (candidates.length === 0) {
+    throw new Error(
+      lang === 'vi'
+        ? 'Chưa có API Key nào đang bật. Hãy thêm hoặc bật ít nhất 1 API Key trong AI LLM.'
+        : 'No enabled API keys found. Please add or enable at least 1 API key.'
+    );
+  }
+
+  const maxAttempts = normalized.autoRotateOnLimit ? candidates.length : 1;
+  const workingKeys: ApiKeyEntry[] = normalized.apiKeys.map((k) => ({ ...k }));
+  const rotatedFrom: string[] = [];
+
+  for (let i = 0; i < maxAttempts; i++) {
+    const cand = candidates[i];
+    try {
+      const rawJsonText =
+        normalized.provider === 'gemini'
+          ? await callGemini(normalized, cand.entry.key, userPrompt, imageFile, lang)
+          : await callOpenAICompatible(normalized, cand.entry.key, userPrompt, imageFile, lang);
+
+      // Clear cooldown/error on winning key
+      if (workingKeys[cand.index]) {
+        workingKeys[cand.index] = {
+          ...workingKeys[cand.index],
+          cooldownUntil: undefined,
+          lastError: undefined,
+        };
+      }
+
+      const updatedConfig = normalizeLLMConfig({
+        ...normalized,
+        apiKeys: workingKeys,
+        activeKeyIndex: cand.index,
+        apiKey: cand.entry.key,
+      });
+      saveLLMConfig(updatedConfig);
+      onConfigChange?.(updatedConfig);
+
+      const solved = parseAndSolveLLMJson(rawJsonText, lang);
+      return {
+        ...solved,
+        usedKeyLabel: cand.entry.label,
+        rotatedFrom: rotatedFrom.length > 0 ? rotatedFrom : undefined,
+      };
+    } catch (err) {
+      if (err instanceof LLMRequestError) {
+        if (workingKeys[cand.index]) {
+          workingKeys[cand.index] = {
+            ...workingKeys[cand.index],
+            cooldownUntil: err.cooldownMs > 0 ? Date.now() + err.cooldownMs : undefined,
+            lastError: err.shortReason,
+          };
+        }
+        rotatedFrom.push(`${cand.entry.label} (${err.shortReason})`);
+
+        if (err.rotatable && normalized.autoRotateOnLimit && i < maxAttempts - 1) {
+          continue;
+        }
+
+        const updatedConfig = normalizeLLMConfig({
+          ...normalized,
+          apiKeys: workingKeys,
+        });
+        saveLLMConfig(updatedConfig);
+        onConfigChange?.(updatedConfig);
+
+        if (rotatedFrom.length > 1) {
+          throw new Error(
+            lang === 'vi'
+              ? `Tất cả ${rotatedFrom.length} API Key đều gặp giới hạn/lỗi: ${rotatedFrom.join(' -> ')}. Hãy thêm key mới hoặc đợi hết giới hạn.`
+              : `All ${rotatedFrom.length} API keys hit limits/errors: ${rotatedFrom.join(' -> ')}.`
+          );
+        }
+        throw err;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error(
+    lang === 'vi' ? 'Không thể hoàn tất yêu cầu AI LLM.' : 'Failed to complete AI LLM request.'
+  );
 }
 
-export async function testLLMConnection(
+export async function testSingleApiKey(
   config: LLMConfig,
+  keyValue: string,
   lang: 'vi' | 'en' = 'vi'
 ): Promise<{ ok: boolean; message: string }> {
   try {
-    if (config.provider !== 'ollama' && !config.apiKey.trim()) {
+    const trimmedKey = keyValue.trim();
+    if (config.provider !== 'ollama' && !trimmedKey) {
       return {
         ok: false,
-        message: lang === 'vi' ? 'Vui lòng nhập API Key trước.' : 'Please enter an API Key.',
+        message: lang === 'vi' ? 'Chưa nhập API Key.' : 'API Key is empty.',
       };
     }
 
     if (config.provider === 'gemini') {
-      const url = `${config.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(config.apiKey.trim())}`;
+      const url = `${config.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(trimmedKey)}`;
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -867,14 +1219,14 @@ export async function testLLMConnection(
         ok: true,
         message:
           lang === 'vi'
-            ? `Kết nối thành công (${config.model})!`
-            : `Connected successfully (${config.model})!`,
+            ? `Hoạt động tốt (${config.model})`
+            : `Connected (${config.model})`,
       };
     }
 
     const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (config.apiKey.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+    if (trimmedKey) headers.Authorization = `Bearer ${trimmedKey}`;
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -893,8 +1245,8 @@ export async function testLLMConnection(
       ok: true,
       message:
         lang === 'vi'
-          ? `Kết nối thành công (${config.model})!`
-          : `Connected successfully (${config.model})!`,
+          ? `Hoạt động tốt (${config.model})`
+          : `Connected (${config.model})`,
     };
   } catch (err) {
     return {
@@ -905,4 +1257,61 @@ export async function testLLMConnection(
           : `Connection failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+export async function testAllLLMKeys(
+  config: LLMConfig,
+  lang: 'vi' | 'en' = 'vi'
+): Promise<{
+  ok: boolean;
+  message: string;
+  results: Array<{ id: string; label: string; ok: boolean; message: string }>;
+}> {
+  if (config.provider === 'ollama') {
+    const single = await testSingleApiKey(config, '', lang);
+    return {
+      ok: single.ok,
+      message: single.message,
+      results: [{ id: 'ollama', label: 'Ollama', ok: single.ok, message: single.message }],
+    };
+  }
+
+  const enabled = getEnabledKeys(config);
+  if (enabled.length === 0) {
+    return {
+      ok: false,
+      message: lang === 'vi' ? 'Vui lòng nhập ít nhất 1 API Key.' : 'Please enter at least 1 API Key.',
+      results: [],
+    };
+  }
+
+  const results: Array<{ id: string; label: string; ok: boolean; message: string }> = [];
+  for (const item of enabled) {
+    const res = await testSingleApiKey(config, item.entry.key, lang);
+    results.push({
+      id: item.entry.id,
+      label: item.entry.label,
+      ok: res.ok,
+      message: res.message,
+    });
+  }
+
+  const passCount = results.filter((r) => r.ok).length;
+  const anyOk = passCount > 0;
+  const summary =
+    results.length === 1
+      ? `${results[0].label}: ${results[0].message}`
+      : lang === 'vi'
+      ? `${passCount}/${results.length} API Key hoạt động tốt (${config.model}).`
+      : `${passCount}/${results.length} API Keys working (${config.model}).`;
+
+  return { ok: anyOk, message: summary, results };
+}
+
+export async function testLLMConnection(
+  config: LLMConfig,
+  lang: 'vi' | 'en' = 'vi'
+): Promise<{ ok: boolean; message: string }> {
+  const res = await testAllLLMKeys(config, lang);
+  return { ok: res.ok, message: res.message };
 }

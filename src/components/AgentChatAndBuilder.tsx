@@ -34,6 +34,7 @@ import {
 } from '../engine/excelExport';
 import {
   formulateAndSolveWithLLM,
+  getEnabledKeys,
   isLLMConfigured,
   LLM_PROVIDER_PRESETS,
   LLMConfig,
@@ -55,6 +56,7 @@ interface AgentChatAndBuilderProps {
   lang: 'vi' | 'en';
   llmConfig: LLMConfig;
   onOpenLlmSettings: () => void;
+  onUpdateLlmConfig: (next: LLMConfig) => void;
 }
 
 interface SolvedEntry {
@@ -895,6 +897,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
   lang,
   llmConfig,
   onOpenLlmSettings,
+  onUpdateLlmConfig,
 }) => {
   const [mode, setMode] = useState<'quick' | 'builder'>('quick');
   const [history, setHistory] = useState<SolvedEntry[]>([]);
@@ -930,6 +933,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
   ]);
 
   const llmReady = isLLMConfigured(llmConfig);
+  const enabledKeyCount = getEnabledKeys(llmConfig).length;
   const llmSupportsVision = llmReady && LLM_PROVIDER_PRESETS[llmConfig.provider].supportsVision;
 
   const loadFormulatedIntoBuilder = (formulated: LLMFormulatedModel) => {
@@ -1010,7 +1014,19 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
         lang,
         uploadedSheets: sheets,
         imageFile,
+        onConfigChange: onUpdateLlmConfig,
       });
+
+      const keySuffix =
+        enabledKeyCount > 1 && llmRes.usedKeyLabel ? ` · ${llmRes.usedKeyLabel}` : '';
+
+      if (llmRes.rotatedFrom && llmRes.rotatedFrom.length > 0 && llmRes.usedKeyLabel) {
+        setStatusNotice(
+          lang === 'vi'
+            ? `Đã tự động đổi key (${llmRes.rotatedFrom.join(', ')} → ${llmRes.usedKeyLabel}).`
+            : `Auto-switched API key (${llmRes.rotatedFrom.join(', ')} → ${llmRes.usedKeyLabel}).`
+        );
+      }
 
       if (llmRes.kind === 'batch_chapter') {
         const batchReply = solveChaptersBatch(
@@ -1024,7 +1040,7 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
           attachmentName,
           imagePreviewUrl,
           source: 'local',
-          providerLabel: `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} → Local MILP`,
+          providerLabel: `${LLM_PROVIDER_PRESETS[llmConfig.provider].name}${keySuffix} → Local MILP`,
           reply: batchReply,
           uploadedSheetsSnapshot: sheets,
           imageFileSnapshot: imageFile,
@@ -1045,8 +1061,8 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
         source: 'llm',
         providerLabel:
           llmRes.kind === 'chat'
-            ? `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} · Chat`
-            : `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} · Local MILP`,
+            ? `${LLM_PROVIDER_PRESETS[llmConfig.provider].name}${keySuffix} · Chat`
+            : `${LLM_PROVIDER_PRESETS[llmConfig.provider].name}${keySuffix} · Local MILP`,
         llmResult: llmRes,
         uploadedSheetsSnapshot: sheets,
         imageFileSnapshot: imageFile,
@@ -1601,7 +1617,9 @@ export const AgentChatAndBuilder: React.FC<AgentChatAndBuilderProps> = ({
           <button type="button" className="btn btn-sm" onClick={onOpenLlmSettings}>
             <span className={`dot ${llmReady ? 'dot-ok' : 'dot-muted'}`} />
             {llmReady
-              ? `${LLM_PROVIDER_PRESETS[llmConfig.provider].name} (${llmConfig.routingMode})`
+              ? `${LLM_PROVIDER_PRESETS[llmConfig.provider].name}${
+                  enabledKeyCount > 1 ? ` · ${enabledKeyCount} keys` : ''
+                } (${llmConfig.routingMode})`
               : lang === 'vi'
               ? 'Kết nối AI LLM cho bài ngoài DB'
               : 'Connect AI LLM for new problems'}

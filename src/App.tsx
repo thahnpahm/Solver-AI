@@ -10,6 +10,7 @@ import { AgentChatAndBuilder } from './components/AgentChatAndBuilder';
 import { TestSuiteView } from './components/TestSuiteView';
 import { LlmSettingsModal } from './components/LlmSettingsModal';
 import {
+  getEnabledKeys,
   isLLMConfigured,
   LLMConfig,
   loadLLMConfig,
@@ -51,6 +52,12 @@ export const App: React.FC = () => {
   const [llmModalOpen, setLlmModalOpen] = useState(false);
 
   const llmActive = isLLMConfigured(llmConfig);
+  const enabledKeyCount = getEnabledKeys(llmConfig).length;
+
+  const handleUpdateLlmConfig = (next: LLMConfig) => {
+    setLlmConfig(next);
+    saveLLMConfig(next);
+  };
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -149,13 +156,13 @@ export const App: React.FC = () => {
               onClick={() => setLlmModalOpen(true)}
               title={
                 lang === 'vi'
-                  ? 'Cấu hình AI LLM (Gemini / Groq / OpenAI / Ollama)'
-                  : 'Configure AI LLM (BYOK)'
+                  ? `Cấu hình AI LLM (${enabledKeyCount} key đang bật)`
+                  : `Configure AI LLM (${enabledKeyCount} keys enabled)`
               }
             >
               <span className={`dot ${llmActive ? 'dot-ok' : 'dot-muted'}`} />
               <Cpu size={13} />
-              AI LLM
+              {enabledKeyCount > 1 ? `AI LLM · ${enabledKeyCount} keys` : 'AI LLM'}
             </button>
 
             <button
@@ -205,6 +212,7 @@ export const App: React.FC = () => {
               lang={lang}
               llmConfig={llmConfig}
               onOpenLlmSettings={() => setLlmModalOpen(true)}
+              onUpdateLlmConfig={handleUpdateLlmConfig}
             />
           )}
 
@@ -231,10 +239,7 @@ export const App: React.FC = () => {
         <LlmSettingsModal
           config={llmConfig}
           lang={lang}
-          onSave={(next) => {
-            setLlmConfig(next);
-            saveLLMConfig(next);
-          }}
+          onSave={handleUpdateLlmConfig}
           onClose={() => setLlmModalOpen(false)}
         />
       )}
