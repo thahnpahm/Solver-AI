@@ -115,8 +115,9 @@ function sanitizeKeyEntries(
   rawList: unknown,
   legacySingleKey?: string
 ): ApiKeyEntry[] {
+  const hasExplicitArray = Array.isArray(rawList);
   const entries: ApiKeyEntry[] = [];
-  if (Array.isArray(rawList)) {
+  if (hasExplicitArray) {
     rawList.forEach((raw, idx) => {
       if (!raw || typeof raw !== 'object') return;
       const item = raw as Partial<ApiKeyEntry>;
@@ -146,15 +147,9 @@ function sanitizeKeyEntries(
     entries.push({
       id: 'key_1',
       label: 'Key #1',
-      key: typeof legacySingleKey === 'string' ? legacySingleKey.trim() : '',
+      key: !hasExplicitArray && typeof legacySingleKey === 'string' ? legacySingleKey.trim() : '',
       enabled: true,
     });
-  } else if (
-    entries.every((e) => !e.key) &&
-    typeof legacySingleKey === 'string' &&
-    legacySingleKey.trim()
-  ) {
-    entries[0] = { ...entries[0], key: legacySingleKey.trim() };
   }
 
   return entries;
@@ -198,10 +193,13 @@ export function normalizeLLMConfig(raw: Partial<LLMConfig>): LLMConfig {
   // Prefer keeping apiKey synced with the active enabled key, or first enabled non-empty key
   const activeCandidate = apiKeys[activeKeyIndex];
   const firstEnabled = apiKeys.find((e) => e.enabled && e.key.trim().length > 0);
+  const firstNonEmpty = apiKeys.find((e) => e.key.trim().length > 0);
   const syncedApiKey =
     activeCandidate && activeCandidate.enabled && activeCandidate.key.trim()
       ? activeCandidate.key.trim()
-      : firstEnabled?.key.trim() ?? legacyKey;
+      : firstEnabled?.key.trim() ??
+        firstNonEmpty?.key.trim() ??
+        (!Array.isArray(raw.apiKeys) ? legacyKey : '');
 
   return {
     provider,
@@ -270,14 +268,15 @@ export function saveLLMConfig(cfg: LLMConfig): void {
 export function getEnabledKeys(
   cfg: Pick<LLMConfig, 'apiKeys' | 'apiKey'>
 ): Array<{ entry: ApiKeyEntry; index: number }> {
-  const list = Array.isArray(cfg.apiKeys) ? cfg.apiKeys : [];
+  const hasPool = Array.isArray(cfg.apiKeys);
+  const list = hasPool ? cfg.apiKeys : [];
   const enabled: Array<{ entry: ApiKeyEntry; index: number }> = [];
   list.forEach((entry, index) => {
     if (entry.enabled && entry.key.trim().length > 0) {
       enabled.push({ entry: { ...entry, key: entry.key.trim() }, index });
     }
   });
-  if (enabled.length === 0 && typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) {
+  if (!hasPool && typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) {
     enabled.push({
       entry: {
         id: 'key_1',

@@ -143,7 +143,7 @@ export const LlmSettingsModal: React.FC<LlmSettingsModalProps> = ({
             }
           : item
       );
-      return { ...prev, apiKeys: nextKeys };
+      return normalizeLLMConfig({ ...prev, apiKeys: nextKeys });
     });
     setTestResult(null);
   };
@@ -151,8 +151,9 @@ export const LlmSettingsModal: React.FC<LlmSettingsModalProps> = ({
   const handleRemoveKeyEntry = (idx: number) => {
     setDraft((prev) => {
       if (prev.apiKeys.length <= 1) {
-        return {
+        return normalizeLLMConfig({
           ...prev,
+          apiKey: '',
           activeKeyIndex: 0,
           apiKeys: [
             {
@@ -162,17 +163,17 @@ export const LlmSettingsModal: React.FC<LlmSettingsModalProps> = ({
               enabled: true,
             },
           ],
-        };
+        });
       }
       const nextKeys = prev.apiKeys.filter((_, i) => i !== idx);
       let nextActive = prev.activeKeyIndex;
       if (idx < nextActive) nextActive--;
       if (nextActive >= nextKeys.length) nextActive = Math.max(0, nextKeys.length - 1);
-      return {
+      return normalizeLLMConfig({
         ...prev,
         activeKeyIndex: nextActive,
         apiKeys: nextKeys,
-      };
+      });
     });
     setTestResult(null);
   };
